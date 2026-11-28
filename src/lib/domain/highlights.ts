@@ -11,6 +11,11 @@ export const MIN_HIGHLIGHT_RECT_DIMENSION = 0.0005;
 export const SAME_LINE_Y_TOLERANCE_RATIO = 0.35;
 export const SAME_LINE_GAP_TOLERANCE_RATIO = 0.6;
 export const NEAR_DUPLICATE_OVERLAP_THRESHOLD = 0.92;
+export const MAX_HIGHLIGHT_NOTE_BYTES = 32_768;
+export const HIGHLIGHT_NOTE_PREVIEW_MAX_CHARS = 280;
+export const HIGHLIGHT_NOTE_PREVIEW_MAX_LINES = 4;
+export const POPOVER_NOTE_MIN_WIDTH_PX = 272;
+export const POPOVER_NOTE_MIN_HEIGHT_PX = 165;
 export const DEFAULT_POPOVER_MARGIN_PX = 8;
 export const DEFAULT_POPOVER_GAP_PX = 8;
 
@@ -34,6 +39,84 @@ interface LineBand {
 
 export function isHighlightColor(value: unknown): value is HighlightColor {
   return value === "yellow" || value === "green" || value === "pink";
+}
+
+/**
+ * Normalizes line endings to `\n` and collapses empty or whitespace-only notes to `null`,
+ * while preserving non-blank trailing spaces/newlines so live auto-save never jumps the caret.
+ */
+export function normalizeHighlightNote(
+  raw: string | null | undefined,
+): string | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const normalized = raw.replace(/\r\n?/g, "\n");
+  return normalized.trim().length === 0 ? null : normalized;
+}
+
+/**
+ * Returns `true` when `record` carries a non-empty user note.
+ */
+export function hasHighlightNote(
+  record: Pick<HighlightRecord, "note"> | null | undefined,
+): boolean {
+  return normalizeHighlightNote(record?.note) !== null;
+}
+
+/**
+ * Formats a highlight note into a concise read-only hover preview string capped
+ * by line count and character budget, returning `null` when the note is empty.
+ */
+export function formatHighlightNotePreview(
+  raw: string | null | undefined,
+  maxChars = HIGHLIGHT_NOTE_PREVIEW_MAX_CHARS,
+  maxLines = HIGHLIGHT_NOTE_PREVIEW_MAX_LINES,
+): string | null {
+  const normalized = normalizeHighlightNote(raw);
+  if (normalized === null) {
+    return null;
+  }
+
+  const safeMaxChars = Math.max(1, Math.floor(maxChars));
+  const safeMaxLines = Math.max(1, Math.floor(maxLines));
+
+  const compact = normalized
+    .replace(/\n{3,}/g, "\n\n")
+    .replace(/^(?:[ \t]*\n)+/, "")
+    .replace(/(?:\n[ \t]*)+$/, "")
+    .trim();
+  if (compact.length === 0) {
+    return null;
+  }
+
+  const lines = compact.split("\n");
+  let truncated = false;
+  let candidate = compact;
+  if (lines.length > safeMaxLines) {
+    candidate = lines.slice(0, safeMaxLines).join("\n").trimEnd();
+    truncated = true;
+  }
+
+  const codePoints = Array.from(candidate);
+  if (codePoints.length > safeMaxChars) {
+    let sliceEnd = safeMaxChars;
+    const minWordBoundary = Math.floor(safeMaxChars * 0.6);
+    for (let i = sliceEnd; i >= minWordBoundary; i -= 1) {
+      const ch = codePoints[i];
+      if (ch !== undefined && /\s/.test(ch)) {
+        sliceEnd = i;
+        break;
+      }
+    }
+    candidate = codePoints.slice(0, sliceEnd).join("").trimEnd();
+    truncated = true;
+  }
+
+  if (candidate.length === 0) {
+    return null;
+  }
+  return truncated ? `${candidate}…` : candidate;
 }
 
 function sanitizeRect(rect: NormalizedRect): NormalizedRect | null {
@@ -635,5 +718,205 @@ export function computePopoverPosition({
     left,
     top: Math.max(safeMargin, Math.min(aboveTop, maxTop)),
     placement: "above",
+  };
+}
+
+export type PopoverResizeEdge = "right" | "bottom" | "corner";
+
+export interface ClampPopoverNoteSizeParams {
+  readonly width: number;
+  readonly height: number;
+  readonly containerWidth: number;
+  readonly containerHeight: number;
+  readonly minWidth?: number;
+  readonly minHeight?: number;
+  readonly margin?: number;
+}
+
+export interface PopoverSize {
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface ComputeResizedPopoverBoundsParams {
+  readonly edge: PopoverResizeEdge;
+  readonly startLeft: number;
+  readonly startTop: number;
+  readonly startWidth: number;
+  readonly startHeight: number;
+  readonly deltaX: number;
+  readonly deltaY: number;
+  readonly containerWidth: number;
+  readonly containerHeight: number;
+  readonly minWidth?: number;
+  readonly minHeight?: number;
+  readonly margin?: number;
+}
+
+export interface ResizedPopoverBounds {
+  readonly left: number;
+  readonly top: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+/**
+ * Clamps a user-resized highlight note popover size between the default minimum
+ * (`272x165`) and the available `.viewport-host` bounds minus margin.
+ */
+export function clampPopoverNoteSize({
+  width,
+  height,
+  containerWidth,
+  containerHeight,
+  minWidth = POPOVER_NOTE_MIN_WIDTH_PX,
+  minHeight = POPOVER_NOTE_MIN_HEIGHT_PX,
+  margin = DEFAULT_POPOVER_MARGIN_PX,
+}: ClampPopoverNoteSizeParams): PopoverSize {
+  const safeMargin = Math.max(
+    0,
+    sanitizeFiniteNumber(margin, DEFAULT_POPOVER_MARGIN_PX),
+  );
+  const safeContainerW = Math.max(0, sanitizeFiniteNumber(containerWidth));
+  const safeContainerH = Math.max(0, sanitizeFiniteNumber(containerHeight));
+  const maxWidth = Math.max(1, safeContainerW - safeMargin * 2);
+  const maxHeight = Math.max(1, safeContainerH - safeMargin * 2);
+  const effectiveMinW = Math.min(
+    Math.max(1, sanitizeFiniteNumber(minWidth, POPOVER_NOTE_MIN_WIDTH_PX)),
+    maxWidth,
+  );
+  const effectiveMinH = Math.min(
+    Math.max(1, sanitizeFiniteNumber(minHeight, POPOVER_NOTE_MIN_HEIGHT_PX)),
+    maxHeight,
+  );
+
+  const clampedW = Math.round(
+    Math.max(
+      effectiveMinW,
+      Math.min(sanitizeFiniteNumber(width, effectiveMinW), maxWidth),
+    ),
+  );
+  const clampedH = Math.round(
+    Math.max(
+      effectiveMinH,
+      Math.min(sanitizeFiniteNumber(height, effectiveMinH), maxHeight),
+    ),
+  );
+  return { width: clampedW, height: clampedH };
+}
+
+/**
+ * Computes clamped `(left, top, width, height)` for an active pointer resize gesture on
+ * `#highlight-popover`, keeping the top-left origin pinned until growth reaches container edges.
+ */
+export function computeResizedPopoverBounds({
+  edge,
+  startLeft,
+  startTop,
+  startWidth,
+  startHeight,
+  deltaX,
+  deltaY,
+  containerWidth,
+  containerHeight,
+  minWidth = POPOVER_NOTE_MIN_WIDTH_PX,
+  minHeight = POPOVER_NOTE_MIN_HEIGHT_PX,
+  margin = DEFAULT_POPOVER_MARGIN_PX,
+}: ComputeResizedPopoverBoundsParams): ResizedPopoverBounds {
+  const safeMargin = Math.max(
+    0,
+    sanitizeFiniteNumber(margin, DEFAULT_POPOVER_MARGIN_PX),
+  );
+  const safeContainerW = Math.max(0, sanitizeFiniteNumber(containerWidth));
+  const safeContainerH = Math.max(0, sanitizeFiniteNumber(containerHeight));
+  const safeStartLeft = sanitizeFiniteNumber(startLeft, safeMargin);
+  const safeStartTop = sanitizeFiniteNumber(startTop, safeMargin);
+  const safeStartW = sanitizeFiniteNumber(startWidth, minWidth);
+  const safeStartH = sanitizeFiniteNumber(startHeight, minHeight);
+  const safeDeltaX = sanitizeFiniteNumber(deltaX, 0);
+  const safeDeltaY = sanitizeFiniteNumber(deltaY, 0);
+
+  const rawWidth = edge === "bottom" ? safeStartW : safeStartW + safeDeltaX;
+  const rawHeight = edge === "right" ? safeStartH : safeStartH + safeDeltaY;
+
+  const { width, height } = clampPopoverNoteSize({
+    width: rawWidth,
+    height: rawHeight,
+    containerWidth: safeContainerW,
+    containerHeight: safeContainerH,
+    minWidth,
+    minHeight,
+    margin: safeMargin,
+  });
+
+  const maxLeft = Math.max(safeMargin, safeContainerW - safeMargin - width);
+  const maxTop = Math.max(safeMargin, safeContainerH - safeMargin - height);
+  const left = Math.round(
+    Math.max(safeMargin, Math.min(safeStartLeft, maxLeft)),
+  );
+  const top = Math.round(Math.max(safeMargin, Math.min(safeStartTop, maxTop)));
+
+  return { left, top, width, height };
+}
+
+export interface ComputeDraggedPopoverPositionParams {
+  readonly startLeft: number;
+  readonly startTop: number;
+  readonly deltaX: number;
+  readonly deltaY: number;
+  readonly popoverWidth: number;
+  readonly popoverHeight: number;
+  readonly containerWidth: number;
+  readonly containerHeight: number;
+  readonly margin?: number;
+}
+
+export interface DraggedPopoverPosition {
+  readonly left: number;
+  readonly top: number;
+}
+
+/**
+ * Computes clamped `.viewport-host`-relative `(left, top)` coordinates while dragging
+ * `#highlight-popover` by its `.popover-bar`, keeping the popover within container margins.
+ */
+export function computeDraggedPopoverPosition({
+  startLeft,
+  startTop,
+  deltaX,
+  deltaY,
+  popoverWidth,
+  popoverHeight,
+  containerWidth,
+  containerHeight,
+  margin = DEFAULT_POPOVER_MARGIN_PX,
+}: ComputeDraggedPopoverPositionParams): DraggedPopoverPosition {
+  const safeMargin = Math.max(
+    0,
+    sanitizeFiniteNumber(margin, DEFAULT_POPOVER_MARGIN_PX),
+  );
+  const safeContainerW = Math.max(0, sanitizeFiniteNumber(containerWidth));
+  const safeContainerH = Math.max(0, sanitizeFiniteNumber(containerHeight));
+  const safePopoverW = Math.max(0, sanitizeFiniteNumber(popoverWidth));
+  const safePopoverH = Math.max(0, sanitizeFiniteNumber(popoverHeight));
+  const rawLeft =
+    sanitizeFiniteNumber(startLeft, safeMargin) +
+    sanitizeFiniteNumber(deltaX, 0);
+  const rawTop =
+    sanitizeFiniteNumber(startTop, safeMargin) +
+    sanitizeFiniteNumber(deltaY, 0);
+
+  const maxLeft = Math.max(
+    safeMargin,
+    safeContainerW - safeMargin - safePopoverW,
+  );
+  const maxTop = Math.max(
+    safeMargin,
+    safeContainerH - safeMargin - safePopoverH,
+  );
+
+  return {
+    left: Math.round(Math.max(safeMargin, Math.min(rawLeft, maxLeft))),
+    top: Math.round(Math.max(safeMargin, Math.min(rawTop, maxTop))),
   };
 }

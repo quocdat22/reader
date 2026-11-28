@@ -1,5 +1,6 @@
 <script lang="ts">
   import DropOverlay from "./components/DropOverlay.svelte";
+  import HighlightNotePreview from "./components/HighlightNotePreview.svelte";
   import HighlightPopover from "./components/HighlightPopover.svelte";
   import HomeScreen from "./components/HomeScreen.svelte";
   import NoticeBanner from "./components/NoticeBanner.svelte";
@@ -28,6 +29,7 @@
   let viewportEl = $state<HTMLElement | null>(null);
   let tocDrawerEl = $state<HTMLElement | null>(null);
   let searchBarEl = $state<HTMLElement | null>(null);
+  let highlightPopoverEl = $state<HTMLElement | null>(null);
 
   $effect(() => {
     document.title = store.windowTitle;
@@ -62,6 +64,12 @@
       isInsideSearch: (target) =>
         Boolean(
           searchBarEl && target instanceof Node && searchBarEl.contains(target),
+        ),
+      isInsideHighlightPopover: (target) =>
+        Boolean(
+          highlightPopoverEl &&
+          target instanceof Node &&
+          highlightPopoverEl.contains(target),
         ),
     });
 
@@ -140,7 +148,15 @@
             searchBarEl = el;
           }}
         />
-        <HighlightPopover {store} {actions} getViewportEl={() => viewportEl} />
+        <HighlightNotePreview {store} getViewportEl={() => viewportEl} />
+        <HighlightPopover
+          {store}
+          {actions}
+          getViewportEl={() => viewportEl}
+          onPopoverElement={(el) => {
+            highlightPopoverEl = el;
+          }}
+        />
       </ViewportHost>
     </div>
   </main>

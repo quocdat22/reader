@@ -119,6 +119,7 @@ export interface HighlightRecord {
   readonly color: HighlightColor;
   readonly segments: HighlightSegment[];
   readonly quote: string;
+  readonly note?: string | null;
   readonly created_at_unix: number;
   readonly updated_at_unix: number;
 }

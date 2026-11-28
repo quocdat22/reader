@@ -10,7 +10,11 @@ import type {
   RecentFile,
   SearchMatch,
 } from "../../ipc/types";
-import { createAppActions } from "../actions";
+import {
+  HIGHLIGHT_HOVER_PREVIEW_DELAY_MS,
+  HIGHLIGHT_NOTE_DEBOUNCE_MS,
+  createAppActions,
+} from "../actions";
 import { createAppStore } from "../app-store.svelte";
 import { createDocumentScopeRegistry } from "../doc-scope";
 import { createPersistenceQueue } from "../persistence";
@@ -120,8 +124,23 @@ function createFakeApi(overrides: Partial<ReaderApi> = {}) {
         },
       ],
       quote: "Updated",
+      note: null,
       created_at_unix: 1_764_240_000,
       updated_at_unix: 1_764_240_010,
+    }),
+    updateHighlightNote: async (_fingerprint, id, note) => ({
+      id,
+      color: "yellow",
+      segments: [
+        {
+          page_index: 0,
+          rects: [{ x: 0.1, y: 0.1, width: 0.2, height: 0.02 }],
+        },
+      ],
+      quote: "Updated",
+      note,
+      created_at_unix: 1_764_240_000,
+      updated_at_unix: 1_764_240_020,
     }),
     deleteHighlight: async () => true,
     pickPdfFiles: async () => [],
@@ -1196,5 +1215,501 @@ describe("Runes AppStore + AppActions", () => {
 
     await actions.closeTab("doc-1");
     expect(store.highlighterMode).toBe(false);
+  });
+
+  it("auto-saves highlight notes with debounce coalescing, multi-tab sync, and zero overlay repaints", async () => {
+    vi.useFakeTimers();
+    const sharedFingerprint = "d".repeat(64);
+    const noteCalls: Array<{
+      readonly fp: string;
+      readonly id: string;
+      readonly note: string | null;
+    }> = [];
+
+    const { store, actions } = createHarness({
+      openDocument: async (path) => {
+        const id = path.endsWith("tab-a.pdf") ? 81 : 82;
+        return makeOpenResponse(id, path, {
+          document_fingerprint: sharedFingerprint,
+        });
+      },
+      updateHighlightNote: async (fp, id, note) => {
+        noteCalls.push({ fp, id, note });
+        return {
+          id,
+          color: "yellow",
+          segments: [
+            {
+              page_index: 0,
+              rects: [{ x: 0.1, y: 0.2, width: 0.3, height: 0.02 }],
+            },
+          ],
+          quote: "Note target",
+          note,
+          created_at_unix: 100,
+          updated_at_unix: 250,
+        };
+      },
+    });
+    cleanups.push(() => {
+      actions.dispose();
+      vi.useRealTimers();
+    });
+
+    await actions.openPath("/virtual/tab-a.pdf");
+    await actions.openPath("/virtual/tab-b.pdf");
+    await vi.waitFor(() => {
+      expect(store.docsById.get(81)?.highlights.status).toBe("loaded");
+      expect(store.docsById.get(82)?.highlights.status).toBe("loaded");
+    });
+
+    const created = await actions.createHighlightFromSelection(
+      82,
+      [
+        {
+          page_index: 0,
+          rects: [{ x: 0.1, y: 0.2, width: 0.3, height: 0.02 }],
+        },
+      ],
+      "Note target",
+    );
+    expect(created).not.toBeNull();
+
+    actions.openHighlightPopover({
+      documentId: 82,
+      highlightId: created!.id,
+      anchorRect: { left: 100, top: 150, width: 90, height: 18 },
+    });
+    actions.toggleHighlightPopoverNote();
+    expect(store.activeHighlightPopover?.noteOpen).toBe(true);
+
+    const overlayVersionBefore = store.docsById.get(82)!.highlights.version;
+
+    // Rapid edits coalesce into a single IPC call without repainting `.highlight-layer`.
+    void actions.updateHighlightNote(82, created!.id, "First");
+    await vi.advanceTimersByTimeAsync(HIGHLIGHT_NOTE_DEBOUNCE_MS / 2);
+    void actions.updateHighlightNote(82, created!.id, "First\r\nSecond");
+
+    expect(noteCalls).toEqual([]);
+    expect(store.docsById.get(81)?.highlights.items[0]?.note).toBe(
+      "First\nSecond",
+    );
+    expect(store.docsById.get(82)?.highlights.items[0]?.note).toBe(
+      "First\nSecond",
+    );
+    expect(store.docsById.get(82)?.highlights.version).toBe(
+      overlayVersionBefore,
+    );
+    expect(store.highlightNoteSaveState).toEqual({
+      highlightId: created!.id,
+      status: "saving",
+    });
+
+    await vi.advanceTimersByTimeAsync(HIGHLIGHT_NOTE_DEBOUNCE_MS);
+    expect(noteCalls).toEqual([
+      { fp: sharedFingerprint, id: created!.id, note: "First\nSecond" },
+    ]);
+    expect(store.highlightNoteSaveState).toEqual({
+      highlightId: created!.id,
+      status: "saved",
+    });
+
+    // Editing and reverting back to the committed note before debounce emits zero IPC calls.
+    void actions.updateHighlightNote(82, created!.id, "First\nSecond!");
+    void actions.updateHighlightNote(82, created!.id, "First\nSecond");
+    await vi.advanceTimersByTimeAsync(HIGHLIGHT_NOTE_DEBOUNCE_MS);
+    expect(noteCalls).toHaveLength(1);
+    expect(store.highlightNoteSaveState).toBeNull();
+  });
+
+  it("flushes pending highlight notes on collapse, highlight switch, popover close, unload, and immediate clear", async () => {
+    vi.useFakeTimers();
+    const noteCalls: Array<{
+      readonly id: string;
+      readonly note: string | null;
+    }> = [];
+
+    const { store, actions } = createHarness({
+      openDocument: async (path) => makeOpenResponse(85, path),
+      updateHighlightNote: async (_fp, id, note) => {
+        noteCalls.push({ id, note });
+        return {
+          id,
+          color: "yellow",
+          segments: [
+            {
+              page_index: 0,
+              rects: [{ x: 0.1, y: 0.2, width: 0.3, height: 0.02 }],
+            },
+          ],
+          quote: "Passage",
+          note,
+          created_at_unix: 100,
+          updated_at_unix: 300,
+        };
+      },
+    });
+    cleanups.push(() => {
+      actions.dispose();
+      vi.useRealTimers();
+    });
+
+    await actions.openPath("/virtual/note-flush.pdf");
+    await vi.waitFor(() => {
+      expect(store.activeDoc?.highlights.status).toBe("loaded");
+    });
+
+    const hlA = await actions.createHighlightFromSelection(
+      85,
+      [
+        {
+          page_index: 0,
+          rects: [{ x: 0.1, y: 0.1, width: 0.3, height: 0.02 }],
+        },
+      ],
+      "A",
+    );
+    const hlB = await actions.createHighlightFromSelection(
+      85,
+      [
+        {
+          page_index: 0,
+          rects: [{ x: 0.1, y: 0.3, width: 0.3, height: 0.02 }],
+        },
+      ],
+      "B",
+    );
+    expect(hlA).not.toBeNull();
+    expect(hlB).not.toBeNull();
+
+    // 1. Collapsing note panel flushes immediately.
+    actions.openHighlightPopover({
+      documentId: 85,
+      highlightId: hlA!.id,
+      anchorRect: { left: 80, top: 100, width: 80, height: 18 },
+      noteOpen: true,
+    });
+    void actions.updateHighlightNote(85, hlA!.id, "Flush on collapse");
+    actions.setHighlightPopoverNoteOpen(false);
+    await Promise.resolve();
+    expect(store.activeHighlightPopover?.noteOpen).toBeUndefined();
+    expect(noteCalls).toEqual([{ id: hlA!.id, note: "Flush on collapse" }]);
+
+    // 2. Switching popover to highlight B flushes A's pending edit and resets noteOpen.
+    actions.setHighlightPopoverNoteOpen(true);
+    void actions.updateHighlightNote(85, hlA!.id, "Flush on switch");
+    actions.openHighlightPopover({
+      documentId: 85,
+      highlightId: hlB!.id,
+      anchorRect: { left: 80, top: 240, width: 80, height: 18 },
+    });
+    await Promise.resolve();
+    expect(store.activeHighlightPopover?.highlightId).toBe(hlB!.id);
+    expect(store.activeHighlightPopover?.noteOpen).toBeUndefined();
+    expect(noteCalls.at(-1)).toEqual({
+      id: hlA!.id,
+      note: "Flush on switch",
+    });
+
+    // 3. Closing popover flushes B's pending edit.
+    actions.toggleHighlightPopoverNote();
+    void actions.updateHighlightNote(85, hlB!.id, "Flush on close");
+    actions.closeHighlightPopover();
+    await Promise.resolve();
+    expect(noteCalls.at(-1)).toEqual({ id: hlB!.id, note: "Flush on close" });
+
+    // 4. `flushActiveReadingState` (`beforeunload`) flushes pending notes.
+    actions.openHighlightPopover({
+      documentId: 85,
+      highlightId: hlB!.id,
+      anchorRect: { left: 80, top: 240, width: 80, height: 18 },
+      noteOpen: true,
+    });
+    void actions.updateHighlightNote(85, hlB!.id, "Flush on unload");
+    await actions.flushActiveReadingState();
+    expect(noteCalls.at(-1)).toEqual({
+      id: hlB!.id,
+      note: "Flush on unload",
+    });
+
+    // 5. `clearHighlightNote` persists `null` immediately and collapses note panel.
+    await actions.clearHighlightNote(85, hlB!.id);
+    expect(store.activeHighlightPopover?.noteOpen).toBeUndefined();
+    expect(store.activeDoc?.highlights.items[1]?.note).toBeNull();
+    expect(noteCalls.at(-1)).toEqual({ id: hlB!.id, note: null });
+
+    // 6. Opening popover auto-expands note panel when highlight already has a note,
+    //    and stays compact when highlight has no note.
+    actions.closeHighlightPopover();
+    actions.openHighlightPopover({
+      documentId: 85,
+      highlightId: hlA!.id,
+      anchorRect: { left: 80, top: 100, width: 80, height: 18 },
+    });
+    expect(store.activeHighlightPopover?.noteOpen).toBe(true);
+
+    // Switching back to cleared hlB stays compact; explicit noteOpen: false overrides auto-expand.
+    actions.openHighlightPopover({
+      documentId: 85,
+      highlightId: hlB!.id,
+      anchorRect: { left: 80, top: 240, width: 80, height: 18 },
+    });
+    expect(store.activeHighlightPopover?.noteOpen).toBeUndefined();
+
+    actions.openHighlightPopover({
+      documentId: 85,
+      highlightId: hlA!.id,
+      anchorRect: { left: 80, top: 100, width: 80, height: 18 },
+      noteOpen: false,
+    });
+    expect(store.activeHighlightPopover?.noteOpen).toBeUndefined();
+
+    // Switching directly between two noted highlights flushes the first and auto-opens the second.
+    await actions.updateHighlightNote(85, hlB!.id, "B has a note now", {
+      immediate: true,
+    });
+    actions.setHighlightPopoverNoteOpen(true);
+    void actions.updateHighlightNote(85, hlA!.id, "A updated before swap");
+    actions.openHighlightPopover({
+      documentId: 85,
+      highlightId: hlB!.id,
+      anchorRect: { left: 80, top: 240, width: 80, height: 18 },
+    });
+    await Promise.resolve();
+    expect(store.activeHighlightPopover?.highlightId).toBe(hlB!.id);
+    expect(store.activeHighlightPopover?.noteOpen).toBe(true);
+    expect(noteCalls.at(-1)).toEqual({
+      id: hlA!.id,
+      note: "A updated before swap",
+    });
+  });
+
+  it("isolates concurrent recolor and note updates, cancels pending notes on delete, and rolls back on IPC failure", async () => {
+    vi.useFakeTimers();
+    const recolorDeferred = createDeferred<HighlightRecord>();
+    let failNote = false;
+    const noteCalls: Array<{
+      readonly id: string;
+      readonly note: string | null;
+    }> = [];
+
+    const { store, actions } = createHarness({
+      openDocument: async (path) => makeOpenResponse(90, path),
+      updateHighlightColor: () => recolorDeferred.promise,
+      updateHighlightNote: async (_fp, id, note) => {
+        noteCalls.push({ id, note });
+        if (failNote) {
+          throw new ReaderApiError("io", "disk write failed");
+        }
+        return {
+          id,
+          color: "yellow", // Deliberately stale color to verify field-scoped merge
+          segments: [
+            {
+              page_index: 0,
+              rects: [{ x: 0.1, y: 0.2, width: 0.3, height: 0.02 }],
+            },
+          ],
+          quote: "Passage",
+          note,
+          created_at_unix: 100,
+          updated_at_unix: 400,
+        };
+      },
+    });
+    cleanups.push(() => {
+      actions.dispose();
+      vi.useRealTimers();
+    });
+
+    await actions.openPath("/virtual/note-races.pdf");
+    await vi.waitFor(() => {
+      expect(store.activeDoc?.highlights.status).toBe("loaded");
+    });
+
+    const created = await actions.createHighlightFromSelection(
+      90,
+      [
+        {
+          page_index: 0,
+          rects: [{ x: 0.1, y: 0.2, width: 0.3, height: 0.02 }],
+        },
+      ],
+      "Passage",
+    );
+    expect(created).not.toBeNull();
+
+    actions.openHighlightPopover({
+      documentId: 90,
+      highlightId: created!.id,
+      anchorRect: { left: 100, top: 150, width: 90, height: 18 },
+      noteOpen: true,
+    });
+
+    // Queue a debounced note edit and concurrently start a recolor whose IPC resolves with stale `note: null`.
+    void actions.updateHighlightNote(90, created!.id, "Preserved note");
+    const recolorPromise = actions.recolorHighlight(90, created!.id, "green");
+    recolorDeferred.resolve({
+      ...created!,
+      color: "green",
+      note: null,
+      updated_at_unix: 350,
+    });
+    await recolorPromise;
+
+    expect(store.activeDoc?.highlights.items[0]?.color).toBe("green");
+    expect(store.activeDoc?.highlights.items[0]?.note).toBe("Preserved note");
+
+    // Flushing the note preserves the newly applied green color despite stale response color.
+    await vi.advanceTimersByTimeAsync(HIGHLIGHT_NOTE_DEBOUNCE_MS);
+    expect(store.activeDoc?.highlights.items[0]?.color).toBe("green");
+    expect(store.activeDoc?.highlights.items[0]?.note).toBe("Preserved note");
+
+    // Failed note save rolls back to committed note, bumps syncSeq, and surfaces workspace banner.
+    const syncSeqBefore = store.highlightNoteSyncSeq;
+    failNote = true;
+    void actions.updateHighlightNote(90, created!.id, "Unsaved broken draft");
+    await vi.advanceTimersByTimeAsync(HIGHLIGHT_NOTE_DEBOUNCE_MS);
+
+    expect(store.activeDoc?.highlights.items[0]?.note).toBe("Preserved note");
+    expect(store.highlightNoteSyncSeq).toBe(syncSeqBefore + 1);
+    expect(store.highlightNoteSaveState).toEqual({
+      highlightId: created!.id,
+      status: "error",
+    });
+    expect(store.banner).toEqual({
+      scope: "workspace",
+      message: "Could not write highlight changes to disk.",
+    });
+
+    // Deleting a highlight cancels any pending debounced note save cleanly.
+    const callsBeforeDelete = noteCalls.length;
+    failNote = false;
+    void actions.updateHighlightNote(90, created!.id, "Should never persist");
+    await actions.deleteHighlight(90, created!.id);
+    await vi.advanceTimersByTimeAsync(HIGHLIGHT_NOTE_DEBOUNCE_MS * 2);
+
+    expect(noteCalls).toHaveLength(callsBeforeDelete);
+    expect(store.activeDoc?.highlights.items).toEqual([]);
+  });
+
+  it("manages hover note preview with 180ms intent delay, instant glide, popover suppression, and dismissal", async () => {
+    vi.useFakeTimers();
+    let docSeq = 0;
+    const { store, actions } = createHarness({
+      openDocument: async (path) => makeOpenResponse(++docSeq + 90, path),
+    });
+    cleanups.push(() => {
+      actions.dispose();
+      vi.useRealTimers();
+    });
+
+    await actions.openPath("/virtual/hover-1.pdf");
+    await actions.openPath("/virtual/hover-2.pdf");
+    const docId = store.activeDoc!.documentId;
+    await vi.waitFor(() => {
+      expect(store.docsById.get(docId)?.highlights.status).toBe("loaded");
+    });
+
+    const plainHl = await actions.createHighlightFromSelection(
+      docId,
+      [
+        {
+          page_index: 0,
+          rects: [{ x: 0.1, y: 0.1, width: 0.3, height: 0.02 }],
+        },
+      ],
+      "Plain",
+    );
+    const notedA = await actions.createHighlightFromSelection(
+      docId,
+      [
+        {
+          page_index: 0,
+          rects: [{ x: 0.1, y: 0.25, width: 0.3, height: 0.02 }],
+        },
+      ],
+      "Noted A",
+    );
+    const notedB = await actions.createHighlightFromSelection(
+      docId,
+      [
+        {
+          page_index: 0,
+          rects: [{ x: 0.1, y: 0.4, width: 0.3, height: 0.02 }],
+        },
+      ],
+      "Noted B",
+    );
+    await actions.updateHighlightNote(docId, notedA!.id, "Note A", {
+      immediate: true,
+    });
+    await actions.updateHighlightNote(docId, notedB!.id, "Note B", {
+      immediate: true,
+    });
+
+    const hoverPlain = {
+      documentId: docId,
+      highlightId: plainHl!.id,
+      anchorRect: { left: 100, top: 80, width: 80, height: 18 },
+    };
+    const hoverA = {
+      documentId: docId,
+      highlightId: notedA!.id,
+      anchorRect: { left: 100, top: 180, width: 80, height: 18 },
+    };
+    const hoverB = {
+      documentId: docId,
+      highlightId: notedB!.id,
+      anchorRect: { left: 100, top: 300, width: 80, height: 18 },
+    };
+
+    // 1. Highlight without a note never shows hover preview.
+    actions.setHoveredHighlight(hoverPlain);
+    await vi.advanceTimersByTimeAsync(HIGHLIGHT_HOVER_PREVIEW_DELAY_MS * 2);
+    expect(store.hoveredHighlightNote).toBeNull();
+
+    // 2. Highlight with a note waits for the 180ms hover-intent delay; leaving early cancels it.
+    actions.setHoveredHighlight(hoverA);
+    await vi.advanceTimersByTimeAsync(HIGHLIGHT_HOVER_PREVIEW_DELAY_MS - 20);
+    expect(store.hoveredHighlightNote).toBeNull();
+    actions.setHoveredHighlight(null);
+    await vi.advanceTimersByTimeAsync(HIGHLIGHT_HOVER_PREVIEW_DELAY_MS);
+    expect(store.hoveredHighlightNote).toBeNull();
+
+    // 3. Dwelling 180ms shows hoverA, and gliding directly to hoverB swaps immediately.
+    actions.setHoveredHighlight(hoverA);
+    await vi.advanceTimersByTimeAsync(HIGHLIGHT_HOVER_PREVIEW_DELAY_MS);
+    expect(store.hoveredHighlightNote).toEqual(hoverA);
+
+    actions.setHoveredHighlight(hoverB);
+    expect(store.hoveredHighlightNote).toEqual(hoverB);
+
+    // 4. Opening popover dismisses preview immediately and suppresses further hover previews.
+    actions.openHighlightPopover(hoverB);
+    expect(store.hoveredHighlightNote).toBeNull();
+    actions.setHoveredHighlight(hoverA);
+    await vi.advanceTimersByTimeAsync(HIGHLIGHT_HOVER_PREVIEW_DELAY_MS * 2);
+    expect(store.hoveredHighlightNote).toBeNull();
+    actions.closeHighlightPopover();
+
+    // 5. Zoom, tab switch, clearHighlightNote, and deleteHighlight all dismiss preview.
+    actions.setHoveredHighlight(hoverA);
+    await vi.advanceTimersByTimeAsync(HIGHLIGHT_HOVER_PREVIEW_DELAY_MS);
+    expect(store.hoveredHighlightNote).toEqual(hoverA);
+    actions.requestZoomStep(1);
+    expect(store.hoveredHighlightNote).toBeNull();
+
+    actions.setHoveredHighlight(hoverA);
+    await vi.advanceTimersByTimeAsync(HIGHLIGHT_HOVER_PREVIEW_DELAY_MS);
+    expect(store.hoveredHighlightNote).toEqual(hoverA);
+    await actions.clearHighlightNote(docId, notedA!.id);
+    expect(store.hoveredHighlightNote).toBeNull();
+
+    actions.setHoveredHighlight(hoverB);
+    await vi.advanceTimersByTimeAsync(HIGHLIGHT_HOVER_PREVIEW_DELAY_MS);
+    expect(store.hoveredHighlightNote).toEqual(hoverB);
+    await actions.deleteHighlight(docId, notedB!.id);
+    expect(store.hoveredHighlightNote).toBeNull();
   });
 });

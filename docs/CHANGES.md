@@ -18,6 +18,7 @@
 | `CR-008` | Recent files first-page cover previews & disk cache | Implemented | [SPEC §4 IPC](SPEC.md#4-ipc-contract), [SPEC §5 Layout](SPEC.md#core-layout-wireframe), [PHASES Phase 3](PHASES.md#phase-3-minimalist-ui-shell-multi-tab-strip--virtualized-viewport) | [008-recent-cover-previews.md](changes/008-recent-cover-previews.md) |
 | `CR-009` | Clickable PDF links & per-tab navigation history | Implemented | [SPEC §1 Non-Goals](SPEC.md#v1-non-goals-out-of-scope), [SPEC §3 Backend](SPEC.md#lightweight-documentbackend-trait-boundary), [SPEC §4 IPC](SPEC.md#4-ipc-contract), [SPEC §5 Chrome/Shortcuts](SPEC.md#aesthetic-direction), [PHASES Phase 1, 2, 4, 5](PHASES.md) | [009-clickable-pdf-links.md](changes/009-clickable-pdf-links.md) |
 | `CR-010` | Minimalist on-page 3-color text highlights (6-phase roadmap) | Implemented | [SPEC §1 Non-Goals](SPEC.md#v1-non-goals-out-of-scope), [SPEC §3 Backend](SPEC.md#3-rust-backend-design), [SPEC §4 IPC](SPEC.md#4-ipc-contract), [SPEC §5 Chrome/Modules/Shortcuts](SPEC.md#aesthetic-direction), [PHASES Phases 2–6](PHASES.md) | [highlights/README.md](highlights/README.md) |
+| `CR-011` | Inline plain-text highlight notes in `#highlight-popover` | Implemented | [SPEC §1 Non-Goals](SPEC.md#v1-non-goals-out-of-scope), [SPEC §4 IPC](SPEC.md#4-ipc-contract), [SPEC §5 Chrome/Modules/Shortcuts](SPEC.md#aesthetic-direction) | [011-highlight-notes.md](changes/011-highlight-notes.md) |
 
 ---
 

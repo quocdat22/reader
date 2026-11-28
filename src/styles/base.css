@@ -30,13 +30,15 @@ body {
 }
 
 button,
-input {
+input,
+textarea {
   font: inherit;
   color: inherit;
 }
 
 button:focus-visible,
 input:focus-visible,
+textarea:focus-visible,
 .tab:focus-visible,
 .toc-row:focus-visible,
 .recent-row-btn:focus-visible {

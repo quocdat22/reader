@@ -46,6 +46,7 @@ pub fn run() {
             commands::get_highlights,
             commands::create_highlight,
             commands::update_highlight_color,
+            commands::update_highlight_note,
             commands::delete_highlight,
         ])
         .run(tauri::generate_context!());

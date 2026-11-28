@@ -36,6 +36,8 @@ Concise architectural, interface, and visual specification for `reader` (`com.ro
 > **Amended by [CR-009](changes/009-clickable-pdf-links.md#3-pdf-link-extraction--security)**: Standard clickable PDF `/Link` annotations (internal destinations and allowlisted `http`/`https`/`mailto` external URIs) and per-tab navigation history are now implemented post-v1.
 >
 > **Amended by [CR-010](highlights/ARCHITECTURE.md#1-content-fingerprinting--on-disk-persistence-src-taurisrchighlightsrs)**: Minimalist on-page 3-color text highlights stored per document in app data (`<app_data_dir>/highlights/<fingerprint>.json`) are now implemented post-v1; highlight notes, highlight drawers, undo/redo, markup shapes, form filling, and source PDF modification remain out of scope.
+>
+> **Amended by [CR-011](changes/011-highlight-notes.md#2-persistence-schema--rust-backend-src-taurisrchighlightsrs)**: Minimalist inline plain-text notes attached to highlights inside `#highlight-popover` (with debounced auto-save stored alongside each `HighlightRecord`) are now implemented post-v1; note/highlight drawers, rich text, undo/redo, markup shapes, form filling, and source PDF modification remain out of scope.
 
 ---
 
@@ -176,6 +178,8 @@ All commands are invoked via `window.__TAURI__.core.invoke`.
 > **Amended by [CR-009](changes/009-clickable-pdf-links.md#4-ipc-commands--wire-dtos)**: Adds `get_page_links` (`{ document_id: u64, page_index: usize } -> Vec<PageLink>`) and `open_external_url` (`{ url: String } -> ()`).
 >
 > **Amended by [CR-010](highlights/ARCHITECTURE.md#2-rust-backend--tauri-ipc-contract)**: Extends `OpenDocumentResponse` with `document_fingerprint` and adds `get_highlights`, `create_highlight`, `update_highlight_color`, and `delete_highlight`.
+>
+> **Amended by [CR-011](changes/011-highlight-notes.md#3-tauri-ipc-contract-src-taurisrccommandsrs-srclibipc)**: Extends `HighlightRecord` with optional `note` and adds `update_highlight_note`.
 
 ### Binary `render_page` Wire Format
 - Bytes `0..4`: `width_px` as unsigned 32-bit little-endian (`u32::to_le_bytes`).
@@ -229,6 +233,8 @@ Apply `.agents/skills/frontend-design/SKILL.md` (two-pass design plan + self-cri
 > **Amended by [CR-009](changes/009-clickable-pdf-links.md#5-frontend-link-layer--navigation-history)**: The document toolbar adds compact `Back` and `Forward` navigation buttons after `#toc-toggle-btn`, and pages host a visually silent `.link-layer` overlay.
 >
 > **Amended by [CR-010](highlights/ARCHITECTURE.md#6-visual-design-tokens-toolbar-controls-popover--keyboard-precedence)**: Adds a compact `26×26px` Highlighter Mode toggle button (expanding inline 3 color swatches when active) in `Toolbar.svelte` and the floating `#highlight-popover` (`[Yellow | Green | Pink | Copy | Delete]`) anchored inside `.viewport-host`.
+>
+> **Amended by [CR-011](changes/011-highlight-notes.md#5-popover-ui--keyboard-rules-srccomponentshighlightpopoversvelte-srclibenginesshortcutsts)**: Adds a Note button (`#highlight-note-btn`) inside `#highlight-popover` (`[Yellow | Green | Pink | Note | Copy | Delete]`) that expands an inline plain-text auto-saving note editor (and opens `#highlight-note-panel` automatically when clicking a highlight that already has a note) while keeping PDF pages free of extra note badges.
 
 ### Core Layout Wireframe
 
@@ -284,6 +290,8 @@ src/
 > **Amended by [CR-007](frontend-svelte5/README.md)**: The vanilla `src/*.js` and `src/styles.css` modules listed above were replaced at CR-007 Phase 5 by TypeScript/Svelte 5 modules under `src/main.ts`, `src/App.svelte`, `src/components/`, `src/lib/{domain,engines,ipc,state}/`, and `src/styles/`. See [CR-007 Architecture](frontend-svelte5/ARCHITECTURE.md) for the live module tree.
 >
 > **Amended by [CR-010](highlights/PHASES.md#3-complete-file-creation--modification-map)**: Adds `src/lib/domain/highlights.ts`, `src/lib/engines/highlight-layer.ts`, `src/components/HighlightPopover.svelte`, and icon components under `src/components/icons/` while retaining framework-free engine isolation.
+>
+> **Amended by [CR-011](changes/011-highlight-notes.md#5-popover-ui--keyboard-rules-srccomponentshighlightpopoversvelte-srclibenginesshortcutsts)**: Adds `src/components/icons/NoteIcon.svelte` and `src/components/HighlightNotePreview.svelte` (read-only hover preview tooltip for noted highlights), and extends `HighlightPopover.svelte`, `src/lib/domain/highlights.ts`, `src/lib/engines/highlight-layer.ts`, and `src/lib/state/actions.ts` with inline note editing and debounced auto-save.
 
 ### Virtualized Viewport & Tab Memory Rules
 - Keep **only the active tab** mounted in the virtualized viewport DOM; on tab switch, snapshot the outgoing tab's scroll/page/zoom/search state, release its `<canvas>` backing stores (`canvas.width = 0; canvas.height = 0`), bump the render epoch, and mount the target tab immediately from its cached `page_dimensions`.
@@ -319,6 +327,8 @@ src/
 > **Amended by [CR-009](changes/009-clickable-pdf-links.md#5-frontend-link-layer--navigation-history)**: Adds `Alt+ArrowLeft` / `Alt+ArrowRight` (and mouse buttons `3` / `4`) for per-tab Back/Forward history, plus `Tab` / `Enter` on focusable page links.
 >
 > **Amended by [CR-010](highlights/ARCHITECTURE.md#64-keyboard-shortcuts-srclibenginesshortcutsts)**: Adds `Ctrl+Shift+H` to toggle Highlighter Mode, unmodified `1`/`2`/`3` to switch active color while in Highlighter Mode, unmodified `Delete`/`Backspace` to remove an inspected highlight while `#highlight-popover` is open, and `Esc` precedence (closing popover before search bar and Highlighter Mode).
+>
+> **Amended by [CR-011](changes/011-highlight-notes.md#5-popover-ui--keyboard-rules-srccomponentshighlightpopoversvelte-srclibenginesshortcutsts)**: `Esc` and `Ctrl+Enter` inside `#highlight-note-input` flush pending note auto-saves and close `#highlight-popover`, returning focus to `#viewport`, while keeping `Delete`/`Backspace`/`1`/`2`/`3`/`Enter` native inside `<textarea>`.
 
 ---
 

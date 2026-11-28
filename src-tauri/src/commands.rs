@@ -363,6 +363,27 @@ pub async fn update_highlight_color(
         })?
 }
 
+/// Updates or clears the plain-text note attached to an existing highlight and persists atomically.
+///
+/// # Errors
+/// - Returns [`ReaderError::InvalidHighlight`] if `fingerprint` or `id` is invalid, or if the
+///   highlight does not exist.
+/// - Returns [`ReaderError::Io`] or [`ReaderError::Internal`] if persistence fails.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn update_highlight_note(
+    state: State<'_, AppState>,
+    fingerprint: String,
+    id: String,
+    note: Option<String>,
+) -> Result<HighlightRecord, ReaderError> {
+    let store = state.highlight_store();
+    tauri::async_runtime::spawn_blocking(move || {
+        store.update_note(&fingerprint, &id, note.as_deref())
+    })
+    .await
+    .map_err(|err| ReaderError::Internal(format!("update highlight note task failed: {err}")))?
+}
+
 /// Deletes an existing highlight by `id` (idempotent) and removes the document JSON file when empty.
 ///
 /// # Errors

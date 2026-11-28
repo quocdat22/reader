@@ -71,8 +71,18 @@ function createFakeApi(): ReaderApi {
       color,
       segments: [],
       quote: "",
+      note: null,
       created_at_unix: 1,
       updated_at_unix: 2,
+    }),
+    updateHighlightNote: async (_fp, id, note) => ({
+      id,
+      color: "yellow",
+      segments: [],
+      quote: "",
+      note,
+      created_at_unix: 1,
+      updated_at_unix: 3,
     }),
     deleteHighlight: async () => true,
     pickPdfFiles: async () => [],
@@ -410,5 +420,102 @@ describe("installShortcutRouter highlighter mode shortcuts", () => {
 
     uninstall();
     actions.dispose();
+  });
+
+  it("protects note textarea editing keys while allowing Esc inside highlight popover to flush and close", async () => {
+    vi.useFakeTimers();
+    const savedNotes: Array<{
+      readonly id: string;
+      readonly note: string | null;
+    }> = [];
+    const store = createAppStore();
+    const scopes = createDocumentScopeRegistry();
+    const api = createFakeApi();
+    api.updateHighlightNote = async (_fp, id, note) => {
+      savedNotes.push({ id, note });
+      return {
+        id,
+        color: "yellow",
+        segments: [
+          {
+            page_index: 0,
+            rects: [{ x: 0.1, y: 0.2, width: 0.4, height: 0.02 }],
+          },
+        ],
+        quote: "Noted highlight",
+        note,
+        created_at_unix: 1,
+        updated_at_unix: 5,
+      };
+    };
+    const persistence = createPersistenceQueue(api);
+    const actions = createAppActions({ store, api, scopes, persistence });
+    const noteTextarea = new MockElement("TEXTAREA");
+
+    const uninstall = installShortcutRouter({
+      store,
+      actions,
+      getViewportEl: () => viewportMock as unknown as HTMLElement,
+      isInsideToc: (target) => target === (tocMock as unknown as EventTarget),
+      isInsideSearch: (target) =>
+        target === (searchMock as unknown as EventTarget),
+      isInsideHighlightPopover: (target) =>
+        target === (noteTextarea as unknown as EventTarget),
+    });
+
+    try {
+      await actions.openPath("/virtual/note-shortcuts.pdf");
+      const created = await actions.createHighlightFromSelection(
+        1,
+        [
+          {
+            page_index: 0,
+            rects: [{ x: 0.1, y: 0.2, width: 0.4, height: 0.02 }],
+          },
+        ],
+        "Noted highlight",
+      );
+      expect(created).not.toBeNull();
+
+      actions.setHighlighterMode(true);
+      actions.openSearch();
+      actions.openHighlightPopover({
+        documentId: 1,
+        highlightId: created!.id,
+        anchorRect: { left: 100, top: 200, width: 120, height: 18 },
+        noteOpen: true,
+      });
+
+      // Typing Delete, Backspace, 2, or Enter inside the note textarea never triggers global highlight/search actions.
+      activeElement = noteTextarea;
+      for (const key of ["Delete", "Backspace", "2", "Enter"]) {
+        const res = dispatchKeydown({ key, target: noteTextarea });
+        expect(res.preventDefault).not.toHaveBeenCalled();
+      }
+      expect(store.activeDoc?.highlights.items).toHaveLength(1);
+      expect(store.activeHighlightColor).toBe("yellow");
+
+      // Queue a debounced note edit, then press Esc inside the note textarea:
+      // flushes pending note, closes popover (leaving SearchBar open), blurs textarea, focuses viewport.
+      void actions.updateHighlightNote(1, created!.id, "Flush via Esc");
+      expect(savedNotes).toEqual([]);
+
+      const escFromNote = dispatchKeydown({
+        key: "Escape",
+        target: noteTextarea,
+      });
+      await Promise.resolve();
+
+      expect(escFromNote.preventDefault).toHaveBeenCalledTimes(1);
+      expect(store.activeHighlightPopover).toBeNull();
+      expect(store.activeDoc?.search.open).toBe(true);
+      expect(noteTextarea.blur).toHaveBeenCalledTimes(1);
+      expect(store.focusRequest?.target).toBe("viewport");
+      expect(savedNotes).toEqual([{ id: created!.id, note: "Flush via Esc" }]);
+    } finally {
+      uninstall();
+      actions.dispose();
+      vi.useRealTimers();
+    }
   });
 });

@@ -7,6 +7,8 @@ import {
 import {
   findNearDuplicateHighlight,
   groupHighlightsByPage,
+  hasHighlightNote,
+  normalizeHighlightNote,
   normalizeHighlightSegments,
 } from "../domain/highlights";
 import {
@@ -45,12 +47,15 @@ import {
   type DocState,
   type DocumentTabItem,
   type FocusTarget,
+  type HoveredHighlightNote,
   type TransitionHooks,
   type ViewportSnapshot,
 } from "./types";
 
 const SEARCH_DEBOUNCE_MS = 200;
 const SEARCHING_INDICATOR_DELAY_MS = 120;
+export const HIGHLIGHT_NOTE_DEBOUNCE_MS = 400;
+export const HIGHLIGHT_HOVER_PREVIEW_DELAY_MS = 180;
 
 export interface OpenPathOptions {
   readonly fromRecent?: boolean;
@@ -79,6 +84,20 @@ interface SearchRuntime {
   inFlight: boolean;
   activeSearchSignal: AbortSignal | null;
   requestSeq: number;
+}
+
+interface PendingNoteSave {
+  readonly fingerprint: string;
+  readonly highlightId: string;
+  timer: ReturnType<typeof setTimeout> | null;
+  pendingNote: string | null;
+  committedNote: string | null;
+  committedUpdatedAt: number;
+}
+
+interface NoteBaseline {
+  readonly committedNote: string | null;
+  readonly committedUpdatedAt: number;
 }
 
 export interface AppActions {
@@ -143,9 +162,21 @@ export interface AppActions {
     highlightId: string,
     color: HighlightColor,
   ): Promise<HighlightRecord | null>;
+  updateHighlightNote(
+    documentId: number,
+    highlightId: string,
+    note: string | null,
+    options?: { readonly immediate?: boolean },
+  ): Promise<HighlightRecord | null>;
+  clearHighlightNote(documentId: number, highlightId: string): Promise<void>;
+  flushPendingHighlightNotes(fingerprint?: string): Promise<void>;
   deleteHighlight(documentId: number, highlightId: string): Promise<void>;
   openHighlightPopover(popover: ActiveHighlightPopover): void;
   closeHighlightPopover(): void;
+  setHoveredHighlight(hover: HoveredHighlightNote | null): void;
+  clearHoveredHighlight(): void;
+  setHighlightPopoverNoteOpen(open: boolean): void;
+  toggleHighlightPopoverNote(): void;
   copyHighlightQuote(documentId: number, highlightId: string): Promise<void>;
   removeRecent(path: string): Promise<void>;
   setRecentQuery(query: string): void;
@@ -173,7 +204,13 @@ export function createAppActions({
   const inFlightOpenPaths = new Set<string>();
   const closingDocIds = new Set<number>();
   const searchRuntimes = new Map<number, SearchRuntime>();
-  const highlightMutationSeqs = new Map<string, number>();
+  const highlightColorSeqs = new Map<string, number>();
+  const highlightNoteSeqs = new Map<string, number>();
+  const highlightDeleteSeqs = new Map<string, number>();
+  const pendingNoteSaves = new Map<string, PendingNoteSave>();
+  const inFlightNoteBaselines = new Map<string, NoteBaseline>();
+  const docHighlightDataSeqs = new Map<number, number>();
+  let hoverPreviewTimer: ReturnType<typeof setTimeout> | null = null;
   let fallbackHighlightIdSeq = 0;
   let focusSeq = 0;
 
@@ -299,7 +336,8 @@ export function createAppActions({
 
     const isActive = store.activeDoc?.documentId === doc.documentId;
     if (isActive) {
-      store.activeHighlightPopover = null;
+      clearHoveredHighlight();
+      closeHighlightPopover();
       hooks.cancelPageInput?.();
       hooks.captureTocScroll?.(doc);
       const snapshot = hooks.captureViewportSnapshot?.(doc) ?? null;
@@ -335,6 +373,7 @@ export function createAppActions({
     }
 
     persistence.cancel(doc.canonicalPath);
+    void flushPendingHighlightNotes(doc.documentFingerprint);
     return {
       path: doc.canonicalPath,
       pageIndex: doc.view.pageIndex,
@@ -492,7 +531,8 @@ export function createAppActions({
   }
 
   async function openHomeTab(): Promise<void> {
-    store.activeHighlightPopover = null;
+    clearHoveredHighlight();
+    closeHighlightPopover();
     const outgoingDoc = store.activeDoc;
     const alreadyOnHome = store.isHomeActive;
 
@@ -608,11 +648,15 @@ export function createAppActions({
       : null;
 
     if (wasActive || store.activeHighlightPopover?.documentId === documentId) {
-      store.activeHighlightPopover = null;
+      closeHighlightPopover();
+    }
+    if (wasActive || store.hoveredHighlightNote?.documentId === documentId) {
+      clearHoveredHighlight();
     }
 
     scopes.dispose(documentId);
     clearSearchRuntime(documentId);
+    docHighlightDataSeqs.delete(documentId);
 
     store.tabsById.delete(tabId);
     store.docsById.delete(documentId);
@@ -730,7 +774,8 @@ export function createAppActions({
     if (!doc) {
       return;
     }
-    store.activeHighlightPopover = null;
+    clearHoveredHighlight();
+    closeHighlightPopover();
     if (hooks.viewportCommands?.setZoomMode) {
       hooks.viewportCommands.setZoomMode(mode);
     } else {
@@ -743,7 +788,8 @@ export function createAppActions({
     if (!doc) {
       return;
     }
-    store.activeHighlightPopover = null;
+    clearHoveredHighlight();
+    closeHighlightPopover();
     const nextScale = getNextZoomStep(doc.view.zoomScale, direction);
     if (hooks.viewportCommands?.setCustomZoom) {
       hooks.viewportCommands.setCustomZoom(nextScale);
@@ -792,7 +838,8 @@ export function createAppActions({
     if (!doc || doc.pageCount <= 0) {
       return;
     }
-    store.activeHighlightPopover = null;
+    clearHoveredHighlight();
+    closeHighlightPopover();
     const clamped = Math.max(0, Math.min(pageIndex, doc.pageCount - 1));
     recordHistoryJump(doc, clamped, 0);
     if (hooks.viewportCommands?.scrollToPage) {
@@ -821,7 +868,8 @@ export function createAppActions({
     if (!doc || !scopes.isAlive(documentId)) {
       return;
     }
-    store.activeHighlightPopover = null;
+    clearHoveredHighlight();
+    closeHighlightPopover();
 
     if (link.target.kind === "internal") {
       if (store.activeDoc?.documentId !== documentId || doc.pageCount <= 0) {
@@ -902,7 +950,8 @@ export function createAppActions({
       return;
     }
 
-    store.activeHighlightPopover = null;
+    clearHoveredHighlight();
+    closeHighlightPopover();
     doc.history.backStack = stepped.nextBackStack;
     doc.history.forwardStack = stepped.nextForwardStack;
 
@@ -1370,7 +1419,8 @@ export function createAppActions({
     if (!store.activeDoc) {
       return;
     }
-    store.activeHighlightPopover = null;
+    clearHoveredHighlight();
+    closeHighlightPopover();
     if (action === "page_down") {
       hooks.viewportCommands?.scrollPageStep?.(1);
     } else if (action === "page_up") {
@@ -1400,25 +1450,55 @@ export function createAppActions({
         zoomScale: doc.view.zoomScale,
       });
     }
-    await persistence.flushAll();
+    await Promise.allSettled([
+      persistence.flushAll(),
+      flushPendingHighlightNotes(),
+    ]);
   }
 
-  function nextHighlightMutationSeq(
-    fingerprint: string,
-    highlightId: string,
-  ): number {
-    const key = `${fingerprint}:${highlightId}`;
-    const next = (highlightMutationSeqs.get(key) ?? 0) + 1;
-    highlightMutationSeqs.set(key, next);
+  function highlightKey(fingerprint: string, highlightId: string): string {
+    return `${fingerprint}:${highlightId}`;
+  }
+
+  function nextSeq(map: Map<string, number>, key: string): number {
+    const next = (map.get(key) ?? 0) + 1;
+    map.set(key, next);
     return next;
   }
 
-  function isLatestHighlightMutationSeq(
-    fingerprint: string,
-    highlightId: string,
+  function isLatestSeq(
+    map: Map<string, number>,
+    key: string,
     seq: number,
   ): boolean {
-    return highlightMutationSeqs.get(`${fingerprint}:${highlightId}`) === seq;
+    return map.get(key) === seq;
+  }
+
+  function clearPendingNoteTimer(entry: PendingNoteSave): void {
+    if (entry.timer !== null) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+  }
+
+  function cancelPendingNoteSave(key: string): void {
+    const pending = pendingNoteSaves.get(key);
+    if (!pending) {
+      return;
+    }
+    clearPendingNoteTimer(pending);
+    pendingNoteSaves.delete(key);
+  }
+
+  function setNoteSaveState(
+    highlightId: string,
+    status: "idle" | "saving" | "saved" | "error",
+  ): void {
+    if (store.activeHighlightPopover?.highlightId !== highlightId) {
+      return;
+    }
+    store.highlightNoteSaveState =
+      status === "idle" ? null : { highlightId, status };
   }
 
   function generateHighlightId(): string {
@@ -1444,15 +1524,23 @@ export function createAppActions({
   function syncHighlightsForFingerprint(
     fingerprint: string,
     updater: (items: readonly HighlightRecord[]) => HighlightRecord[],
+    options: { readonly repaintOverlay?: boolean } = {},
   ): void {
+    const repaintOverlay = options.repaintOverlay !== false;
     for (const doc of store.docsById.values()) {
       if (doc.documentFingerprint !== fingerprint) {
         continue;
       }
       const nextItems = updater(doc.highlights.items);
       doc.highlights.items = nextItems;
-      doc.highlights.byPage = groupHighlightsByPage(nextItems);
-      doc.highlights.version += 1;
+      docHighlightDataSeqs.set(
+        doc.documentId,
+        (docHighlightDataSeqs.get(doc.documentId) ?? 0) + 1,
+      );
+      if (repaintOverlay) {
+        doc.highlights.byPage = groupHighlightsByPage(nextItems);
+        doc.highlights.version += 1;
+      }
     }
   }
 
@@ -1486,7 +1574,7 @@ export function createAppActions({
       return;
     }
 
-    const versionBefore = doc.highlights.version;
+    const dataSeqBefore = docHighlightDataSeqs.get(documentId) ?? 0;
     doc.highlights.status = "loading";
     doc.highlights.errorMessage = null;
 
@@ -1504,7 +1592,7 @@ export function createAppActions({
       doc.highlights.errorMessage = null;
 
       // Avoid overwriting concurrent local mutations applied via same-fingerprint tab sync.
-      if (doc.highlights.version === versionBefore) {
+      if ((docHighlightDataSeqs.get(documentId) ?? 0) === dataSeqBefore) {
         const normalizedRecords = Array.isArray(records) ? records : [];
         doc.highlights.items = normalizedRecords;
         doc.highlights.byPage = groupHighlightsByPage(normalizedRecords);
@@ -1536,7 +1624,8 @@ export function createAppActions({
       return;
     }
     store.highlighterMode = active;
-    store.activeHighlightPopover = null;
+    clearHoveredHighlight();
+    closeHighlightPopover();
     if (active) {
       clearActiveTextSelection();
     }
@@ -1608,18 +1697,30 @@ export function createAppActions({
         return null;
       }
       syncHighlightsForFingerprint(fingerprint, (items) =>
-        items.map((item) => (item.id === id ? persisted : item)),
+        items.map((item) => {
+          if (item.id !== id) {
+            return item;
+          }
+          const preservedNote = normalizeHighlightNote(item.note);
+          return preservedNote !== null
+            ? { ...persisted, note: preservedNote }
+            : persisted;
+        }),
       );
       return persisted;
     } catch (err) {
       if (!hasOpenDocWithFingerprint(fingerprint)) {
         return null;
       }
+      const key = highlightKey(fingerprint, id);
+      cancelPendingNoteSave(key);
+      inFlightNoteBaselines.delete(key);
       syncHighlightsForFingerprint(fingerprint, (items) =>
         items.filter((item) => item.id !== id),
       );
       if (store.activeHighlightPopover?.highlightId === id) {
         store.activeHighlightPopover = null;
+        store.highlightNoteSaveState = null;
       }
       if (store.activeDoc?.documentFingerprint === fingerprint) {
         store.banner = {
@@ -1652,9 +1753,10 @@ export function createAppActions({
     }
 
     const fingerprint = doc.documentFingerprint;
+    const key = highlightKey(fingerprint, highlightId);
     const previousColor = existing.color;
     const previousUpdatedAt = existing.updated_at_unix;
-    const seq = nextHighlightMutationSeq(fingerprint, highlightId);
+    const seq = nextSeq(highlightColorSeqs, key);
     const optimisticUpdatedAt = Math.floor(Date.now() / 1000);
 
     syncHighlightsForFingerprint(fingerprint, (items) =>
@@ -1673,18 +1775,30 @@ export function createAppActions({
       );
       if (
         !hasOpenDocWithFingerprint(fingerprint) ||
-        !isLatestHighlightMutationSeq(fingerprint, highlightId, seq)
+        !isLatestSeq(highlightColorSeqs, key, seq)
       ) {
         return null;
       }
+      // Merge only color + timestamp so concurrent or pending note edits are never clobbered.
       syncHighlightsForFingerprint(fingerprint, (items) =>
-        items.map((item) => (item.id === highlightId ? persisted : item)),
+        items.map((item) =>
+          item.id === highlightId
+            ? {
+                ...item,
+                color: persisted.color,
+                updated_at_unix: Math.max(
+                  item.updated_at_unix,
+                  persisted.updated_at_unix,
+                ),
+              }
+            : item,
+        ),
       );
       return persisted;
     } catch (err) {
       if (
         !hasOpenDocWithFingerprint(fingerprint) ||
-        !isLatestHighlightMutationSeq(fingerprint, highlightId, seq)
+        !isLatestSeq(highlightColorSeqs, key, seq)
       ) {
         return null;
       }
@@ -1709,6 +1823,250 @@ export function createAppActions({
     }
   }
 
+  async function commitHighlightNote(
+    fingerprint: string,
+    highlightId: string,
+    targetNote: string | null,
+    committedNote: string | null,
+    committedUpdatedAt: number,
+  ): Promise<HighlightRecord | null> {
+    const key = highlightKey(fingerprint, highlightId);
+    const seq = nextSeq(highlightNoteSeqs, key);
+    const baseline = inFlightNoteBaselines.get(key) ?? {
+      committedNote,
+      committedUpdatedAt,
+    };
+    inFlightNoteBaselines.set(key, baseline);
+    setNoteSaveState(highlightId, "saving");
+
+    try {
+      const persisted = await api.updateHighlightNote(
+        fingerprint,
+        highlightId,
+        targetNote,
+      );
+      const persistedNote = normalizeHighlightNote(persisted.note);
+      const pending = pendingNoteSaves.get(key);
+      if (pending) {
+        // A newer debounced draft is already queued; advance its rollback baseline to the newly saved value.
+        pending.committedNote = persistedNote;
+        pending.committedUpdatedAt = persisted.updated_at_unix;
+        inFlightNoteBaselines.delete(key);
+        return persisted;
+      }
+      if (!isLatestSeq(highlightNoteSeqs, key, seq)) {
+        return null;
+      }
+      inFlightNoteBaselines.delete(key);
+      if (!hasOpenDocWithFingerprint(fingerprint)) {
+        return persisted;
+      }
+      // Merge only note + timestamp so concurrent recolor operations are never clobbered.
+      syncHighlightsForFingerprint(
+        fingerprint,
+        (items) =>
+          items.map((item) =>
+            item.id === highlightId
+              ? {
+                  ...item,
+                  note: persistedNote,
+                  updated_at_unix: Math.max(
+                    item.updated_at_unix,
+                    persisted.updated_at_unix,
+                  ),
+                }
+              : item,
+          ),
+        { repaintOverlay: false },
+      );
+      setNoteSaveState(highlightId, "saved");
+      return persisted;
+    } catch (err) {
+      if (
+        pendingNoteSaves.has(key) ||
+        !isLatestSeq(highlightNoteSeqs, key, seq)
+      ) {
+        return null;
+      }
+      inFlightNoteBaselines.delete(key);
+      if (hasOpenDocWithFingerprint(fingerprint)) {
+        syncHighlightsForFingerprint(
+          fingerprint,
+          (items) =>
+            items.map((item) =>
+              item.id === highlightId
+                ? {
+                    ...item,
+                    note: baseline.committedNote,
+                    updated_at_unix: baseline.committedUpdatedAt,
+                  }
+                : item,
+            ),
+          { repaintOverlay: false },
+        );
+        store.highlightNoteSyncSeq += 1;
+        setNoteSaveState(highlightId, "error");
+        if (store.activeDoc?.documentFingerprint === fingerprint) {
+          store.banner = {
+            scope: "workspace",
+            message: formatHighlightError(err, "note"),
+          };
+        }
+      }
+      return null;
+    }
+  }
+
+  async function flushPendingNoteKey(
+    key: string,
+  ): Promise<HighlightRecord | null> {
+    const entry = pendingNoteSaves.get(key);
+    if (!entry) {
+      return null;
+    }
+    clearPendingNoteTimer(entry);
+    pendingNoteSaves.delete(key);
+    return commitHighlightNote(
+      entry.fingerprint,
+      entry.highlightId,
+      entry.pendingNote,
+      entry.committedNote,
+      entry.committedUpdatedAt,
+    );
+  }
+
+  async function flushPendingHighlightNotes(
+    fingerprint?: string,
+  ): Promise<void> {
+    const keys: string[] = [];
+    for (const [key, entry] of pendingNoteSaves.entries()) {
+      if (fingerprint === undefined || entry.fingerprint === fingerprint) {
+        keys.push(key);
+      }
+    }
+    if (keys.length === 0) {
+      return;
+    }
+    await Promise.allSettled(keys.map((key) => flushPendingNoteKey(key)));
+  }
+
+  async function updateHighlightNote(
+    documentId: number,
+    highlightId: string,
+    note: string | null,
+    options: { readonly immediate?: boolean } = {},
+  ): Promise<HighlightRecord | null> {
+    const doc = store.docsById.get(documentId);
+    if (!doc || !scopes.isAlive(documentId)) {
+      return null;
+    }
+
+    const existing = doc.highlights.items.find(
+      (item) => item.id === highlightId,
+    );
+    if (!existing) {
+      return null;
+    }
+
+    const fingerprint = doc.documentFingerprint;
+    const key = highlightKey(fingerprint, highlightId);
+    const normalizedNote = normalizeHighlightNote(note);
+    const currentNote = normalizeHighlightNote(existing.note);
+    const pending = pendingNoteSaves.get(key);
+    const inFlightBaseline = inFlightNoteBaselines.get(key);
+
+    const committedNote = pending
+      ? pending.committedNote
+      : inFlightBaseline
+        ? inFlightBaseline.committedNote
+        : currentNote;
+    const committedUpdatedAt = pending
+      ? pending.committedUpdatedAt
+      : inFlightBaseline
+        ? inFlightBaseline.committedUpdatedAt
+        : existing.updated_at_unix;
+
+    if (currentNote !== normalizedNote) {
+      syncHighlightsForFingerprint(
+        fingerprint,
+        (items) =>
+          items.map((item) =>
+            item.id === highlightId ? { ...item, note: normalizedNote } : item,
+          ),
+        { repaintOverlay: false },
+      );
+    }
+
+    if (pending) {
+      clearPendingNoteTimer(pending);
+      pendingNoteSaves.delete(key);
+    }
+
+    if (options.immediate) {
+      if (normalizedNote === committedNote && !inFlightBaseline) {
+        setNoteSaveState(highlightId, "idle");
+        return existing;
+      }
+      return commitHighlightNote(
+        fingerprint,
+        highlightId,
+        normalizedNote,
+        committedNote,
+        committedUpdatedAt,
+      );
+    }
+
+    if (normalizedNote === committedNote && !inFlightBaseline) {
+      setNoteSaveState(highlightId, "idle");
+      return existing;
+    }
+
+    setNoteSaveState(highlightId, "saving");
+    const entry: PendingNoteSave = {
+      fingerprint,
+      highlightId,
+      pendingNote: normalizedNote,
+      committedNote,
+      committedUpdatedAt,
+      timer: setTimeout(() => {
+        void flushPendingNoteKey(key);
+      }, HIGHLIGHT_NOTE_DEBOUNCE_MS),
+    };
+    pendingNoteSaves.set(key, entry);
+    return null;
+  }
+
+  async function clearHighlightNote(
+    documentId: number,
+    highlightId: string,
+  ): Promise<void> {
+    if (store.hoveredHighlightNote?.highlightId === highlightId) {
+      clearHoveredHighlight();
+    }
+    if (
+      store.activeHighlightPopover &&
+      store.activeHighlightPopover.documentId === documentId &&
+      store.activeHighlightPopover.highlightId === highlightId &&
+      store.activeHighlightPopover.noteOpen
+    ) {
+      store.activeHighlightPopover = {
+        documentId: store.activeHighlightPopover.documentId,
+        highlightId: store.activeHighlightPopover.highlightId,
+        anchorRect: store.activeHighlightPopover.anchorRect,
+      };
+    }
+    store.highlightNoteSyncSeq += 1;
+    const persisted = await updateHighlightNote(documentId, highlightId, null, {
+      immediate: true,
+    });
+    if (
+      persisted !== null &&
+      store.activeHighlightPopover?.highlightId === highlightId
+    ) {
+      store.highlightNoteSaveState = null;
+    }
+  }
+
   async function deleteHighlight(
     documentId: number,
     highlightId: string,
@@ -1729,12 +2087,23 @@ export function createAppActions({
       return;
     }
 
-    if (store.activeHighlightPopover?.highlightId === highlightId) {
-      store.activeHighlightPopover = null;
+    const fingerprint = doc.documentFingerprint;
+    const key = highlightKey(fingerprint, highlightId);
+    cancelPendingNoteSave(key);
+    inFlightNoteBaselines.delete(key);
+    nextSeq(highlightNoteSeqs, key);
+    nextSeq(highlightColorSeqs, key);
+
+    if (store.hoveredHighlightNote?.highlightId === highlightId) {
+      clearHoveredHighlight();
     }
 
-    const fingerprint = doc.documentFingerprint;
-    const seq = nextHighlightMutationSeq(fingerprint, highlightId);
+    if (store.activeHighlightPopover?.highlightId === highlightId) {
+      store.activeHighlightPopover = null;
+      store.highlightNoteSaveState = null;
+    }
+
+    const seq = nextSeq(highlightDeleteSeqs, key);
 
     syncHighlightsForFingerprint(fingerprint, (items) =>
       items.filter((item) => item.id !== highlightId),
@@ -1745,7 +2114,7 @@ export function createAppActions({
     } catch (err) {
       if (
         !hasOpenDocWithFingerprint(fingerprint) ||
-        !isLatestHighlightMutationSeq(fingerprint, highlightId, seq)
+        !isLatestSeq(highlightDeleteSeqs, key, seq)
       ) {
         return;
       }
@@ -1767,17 +2136,152 @@ export function createAppActions({
     }
   }
 
-  function openHighlightPopover(popover: ActiveHighlightPopover): void {
-    if (!store.docsById.has(popover.documentId)) {
+  function clearHoverPreviewTimer(): void {
+    if (hoverPreviewTimer !== null) {
+      clearTimeout(hoverPreviewTimer);
+      hoverPreviewTimer = null;
+    }
+  }
+
+  function clearHoveredHighlight(): void {
+    clearHoverPreviewTimer();
+    if (store.hoveredHighlightNote !== null) {
+      store.hoveredHighlightNote = null;
+    }
+  }
+
+  function setHoveredHighlight(hover: HoveredHighlightNote | null): void {
+    clearHoverPreviewTimer();
+    if (!hover || store.activeHighlightPopover !== null) {
+      if (store.hoveredHighlightNote !== null) {
+        store.hoveredHighlightNote = null;
+      }
       return;
     }
-    store.activeHighlightPopover = popover;
+
+    const doc = store.docsById.get(hover.documentId);
+    const record = doc?.highlights.items.find(
+      (item) => item.id === hover.highlightId,
+    );
+    if (!doc || !hasHighlightNote(record)) {
+      if (store.hoveredHighlightNote !== null) {
+        store.hoveredHighlightNote = null;
+      }
+      return;
+    }
+
+    // Gliding directly between two noted highlights swaps immediately without re-waiting.
+    if (store.hoveredHighlightNote !== null) {
+      store.hoveredHighlightNote = hover;
+      return;
+    }
+
+    hoverPreviewTimer = setTimeout(() => {
+      hoverPreviewTimer = null;
+      if (
+        store.activeHighlightPopover !== null ||
+        store.activeDoc?.documentId !== hover.documentId
+      ) {
+        return;
+      }
+      const currentDoc = store.docsById.get(hover.documentId);
+      const currentRecord = currentDoc?.highlights.items.find(
+        (item) => item.id === hover.highlightId,
+      );
+      if (!currentDoc || !hasHighlightNote(currentRecord)) {
+        return;
+      }
+      store.hoveredHighlightNote = hover;
+    }, HIGHLIGHT_HOVER_PREVIEW_DELAY_MS);
+  }
+
+  function openHighlightPopover(popover: ActiveHighlightPopover): void {
+    const doc = store.docsById.get(popover.documentId);
+    if (!doc) {
+      return;
+    }
+    clearHoveredHighlight();
+    const current = store.activeHighlightPopover;
+    if (
+      current &&
+      current.documentId === popover.documentId &&
+      current.highlightId === popover.highlightId
+    ) {
+      const nextNoteOpen = popover.noteOpen ?? current.noteOpen;
+      store.activeHighlightPopover = nextNoteOpen
+        ? {
+            documentId: popover.documentId,
+            highlightId: popover.highlightId,
+            anchorRect: popover.anchorRect,
+            noteOpen: true,
+          }
+        : {
+            documentId: popover.documentId,
+            highlightId: popover.highlightId,
+            anchorRect: popover.anchorRect,
+          };
+      return;
+    }
+    void flushPendingHighlightNotes();
+    store.highlightNoteSaveState = null;
+    const targetHighlight = doc.highlights.items.find(
+      (item) => item.id === popover.highlightId,
+    );
+    const initialNoteOpen =
+      popover.noteOpen ?? hasHighlightNote(targetHighlight);
+    store.activeHighlightPopover = initialNoteOpen
+      ? {
+          documentId: popover.documentId,
+          highlightId: popover.highlightId,
+          anchorRect: popover.anchorRect,
+          noteOpen: true,
+        }
+      : {
+          documentId: popover.documentId,
+          highlightId: popover.highlightId,
+          anchorRect: popover.anchorRect,
+        };
   }
 
   function closeHighlightPopover(): void {
+    void flushPendingHighlightNotes();
+    store.highlightNoteSaveState = null;
     if (store.activeHighlightPopover !== null) {
       store.activeHighlightPopover = null;
     }
+  }
+
+  function setHighlightPopoverNoteOpen(open: boolean): void {
+    const current = store.activeHighlightPopover;
+    if (!current) {
+      return;
+    }
+    const currentlyOpen = Boolean(current.noteOpen);
+    if (currentlyOpen === open) {
+      return;
+    }
+    if (!open) {
+      void flushPendingHighlightNotes();
+      store.activeHighlightPopover = {
+        documentId: current.documentId,
+        highlightId: current.highlightId,
+        anchorRect: current.anchorRect,
+      };
+      return;
+    }
+    store.highlightNoteSaveState = null;
+    store.activeHighlightPopover = {
+      ...current,
+      noteOpen: true,
+    };
+  }
+
+  function toggleHighlightPopoverNote(): void {
+    const current = store.activeHighlightPopover;
+    if (!current) {
+      return;
+    }
+    setHighlightPopoverNoteOpen(!current.noteOpen);
   }
 
   async function copyHighlightQuote(
@@ -1807,7 +2311,7 @@ export function createAppActions({
     try {
       await clipboard.writeText(record.quote);
       if (store.activeHighlightPopover?.highlightId === highlightId) {
-        store.activeHighlightPopover = null;
+        closeHighlightPopover();
       }
     } catch (err) {
       if (
@@ -1823,10 +2327,19 @@ export function createAppActions({
   }
 
   function dispose(): void {
+    clearHoverPreviewTimer();
     for (const documentId of Array.from(searchRuntimes.keys())) {
       clearSearchRuntime(documentId);
     }
-    highlightMutationSeqs.clear();
+    for (const entry of pendingNoteSaves.values()) {
+      clearPendingNoteTimer(entry);
+    }
+    pendingNoteSaves.clear();
+    inFlightNoteBaselines.clear();
+    highlightColorSeqs.clear();
+    highlightNoteSeqs.clear();
+    highlightDeleteSeqs.clear();
+    docHighlightDataSeqs.clear();
     persistence.dispose();
     scopes.disposeAll();
   }
@@ -1867,9 +2380,16 @@ export function createAppActions({
     setActiveHighlightColor,
     createHighlightFromSelection,
     recolorHighlight,
+    updateHighlightNote,
+    clearHighlightNote,
+    flushPendingHighlightNotes,
     deleteHighlight,
     openHighlightPopover,
     closeHighlightPopover,
+    setHoveredHighlight,
+    clearHoveredHighlight,
+    setHighlightPopoverNoteOpen,
+    toggleHighlightPopoverNote,
     copyHighlightQuote,
     removeRecent,
     setRecentQuery,

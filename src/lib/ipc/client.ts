@@ -79,6 +79,11 @@ export interface ReaderApi {
     id: string,
     color: HighlightColor,
   ): Promise<HighlightRecord>;
+  updateHighlightNote(
+    fingerprint: string,
+    id: string,
+    note: string | null,
+  ): Promise<HighlightRecord>;
   deleteHighlight(fingerprint: string, id: string): Promise<boolean>;
   pickPdfFiles(): Promise<string[]>;
   subscribeDragDrop(handlers: DragDropHandlers): Promise<() => void>;
@@ -220,6 +225,17 @@ export function createTauriReaderApi(): ReaderApi {
         fingerprint,
         id,
         color,
+      }),
+
+    updateHighlightNote: (
+      fingerprint: string,
+      id: string,
+      note: string | null,
+    ) =>
+      invokeCommand<HighlightRecord>("update_highlight_note", {
+        fingerprint,
+        id,
+        note,
       }),
 
     deleteHighlight: (fingerprint: string, id: string) =>

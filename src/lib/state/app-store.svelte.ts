@@ -35,7 +35,9 @@ import {
   type DocState,
   type DocViewState,
   type FocusRequest,
+  type HighlightNoteSaveState,
   type HomeTabItem,
+  type HoveredHighlightNote,
   type ScrollAnchor,
   type ShellMode,
   type TabItem,
@@ -177,6 +179,9 @@ export interface AppStore {
   highlighterMode: boolean;
   activeHighlightColor: HighlightColor;
   activeHighlightPopover: ActiveHighlightPopover | null;
+  hoveredHighlightNote: HoveredHighlightNote | null;
+  highlightNoteSaveState: HighlightNoteSaveState | null;
+  highlightNoteSyncSeq: number;
   readonly orderedTabs: TabItem[];
   readonly activeTab: TabItem | null;
   readonly activeDoc: DocState | null;
@@ -216,6 +221,9 @@ export function createAppStore(): AppStore {
   let highlighterMode = $state(false);
   let activeHighlightColor = $state<HighlightColor>(DEFAULT_HIGHLIGHT_COLOR);
   let activeHighlightPopover = $state.raw<ActiveHighlightPopover | null>(null);
+  let hoveredHighlightNote = $state.raw<HoveredHighlightNote | null>(null);
+  let highlightNoteSaveState = $state.raw<HighlightNoteSaveState | null>(null);
+  let highlightNoteSyncSeq = $state(0);
 
   const orderedTabs = $derived.by(() => {
     const list: TabItem[] = [];
@@ -412,6 +420,24 @@ export function createAppStore(): AppStore {
     },
     set activeHighlightPopover(value: ActiveHighlightPopover | null) {
       activeHighlightPopover = value;
+    },
+    get hoveredHighlightNote() {
+      return hoveredHighlightNote;
+    },
+    set hoveredHighlightNote(value: HoveredHighlightNote | null) {
+      hoveredHighlightNote = value;
+    },
+    get highlightNoteSaveState() {
+      return highlightNoteSaveState;
+    },
+    set highlightNoteSaveState(value: HighlightNoteSaveState | null) {
+      highlightNoteSaveState = value;
+    },
+    get highlightNoteSyncSeq() {
+      return highlightNoteSyncSeq;
+    },
+    set highlightNoteSyncSeq(value: number) {
+      highlightNoteSyncSeq = value;
     },
     get orderedTabs() {
       return orderedTabs;

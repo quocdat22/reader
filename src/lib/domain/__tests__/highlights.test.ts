@@ -1,15 +1,24 @@
 import { describe, expect, it } from "vitest";
 import type { HighlightRecord, HighlightSegment } from "../../ipc/types";
+import { formatHighlightError } from "../format-error";
 import {
   DEFAULT_HIGHLIGHT_COLOR,
   HIGHLIGHT_COLORS,
   NEAR_DUPLICATE_OVERLAP_THRESHOLD,
+  POPOVER_NOTE_MIN_HEIGHT_PX,
+  POPOVER_NOTE_MIN_WIDTH_PX,
+  clampPopoverNoteSize,
+  computeDraggedPopoverPosition,
   computePopoverPosition,
+  computeResizedPopoverBounds,
   computeSegmentsOverlapRatio,
   findNearDuplicateHighlight,
+  formatHighlightNotePreview,
   groupHighlightsByPage,
+  hasHighlightNote,
   hitTestPageHighlights,
   isHighlightColor,
+  normalizeHighlightNote,
   normalizeHighlightSegments,
 } from "../highlights";
 
@@ -328,5 +337,197 @@ describe("highlight domain helpers", () => {
       top: 8,
       placement: "above",
     });
+  });
+
+  it("normalizes highlight notes, detects populated notes, and formats note errors", () => {
+    expect(normalizeHighlightNote(undefined)).toBeNull();
+    expect(normalizeHighlightNote(null)).toBeNull();
+    expect(normalizeHighlightNote("")).toBeNull();
+    expect(normalizeHighlightNote("   \r\n\t  ")).toBeNull();
+    expect(normalizeHighlightNote("Line 1\r\nLine 2\rLine 3 ")).toBe(
+      "Line 1\nLine 2\nLine 3 ",
+    );
+
+    expect(hasHighlightNote(null)).toBe(false);
+    expect(hasHighlightNote({ note: undefined })).toBe(false);
+    expect(hasHighlightNote({ note: "   \n " })).toBe(false);
+    expect(hasHighlightNote({ note: "Remember this theorem" })).toBe(true);
+
+    expect(formatHighlightError({ code: "invalid_highlight" }, "note")).toBe(
+      "Highlight could not be updated because its data is no longer valid.",
+    );
+    expect(formatHighlightError({ code: "io" }, "note")).toBe(
+      "Could not write highlight changes to disk.",
+    );
+    expect(formatHighlightError(new Error("boom"), "note")).toBe(
+      "Could not save highlight note.",
+    );
+
+    // Expanded note popover (272x150) flips below near the top edge and clamps inside 640x480.
+    const expandedFlipped = computePopoverPosition({
+      anchorRect: { left: 560, top: 90, width: 60, height: 18 },
+      popoverWidth: 272,
+      popoverHeight: 150,
+      containerWidth: 640,
+      containerHeight: 480,
+    });
+    expect(expandedFlipped).toEqual({
+      left: 360,
+      top: 116,
+      placement: "below",
+    });
+  });
+
+  it("formats concise hover note previews with blank-line collapse, line cap, and word-boundary truncation", () => {
+    expect(formatHighlightNotePreview(null)).toBeNull();
+    expect(formatHighlightNotePreview("   \n\t  ")).toBeNull();
+    expect(formatHighlightNotePreview("Check proof of Lemma 2")).toBe(
+      "Check proof of Lemma 2",
+    );
+
+    // Outer blank lines trim and 3+ consecutive newlines collapse to a single blank line.
+    expect(
+      formatHighlightNotePreview("\n\nLine 1\r\n\r\n\r\n\r\nLine 2\n\n"),
+    ).toBe("Line 1\n\nLine 2");
+
+    // Exceeding 4 lines truncates at line 4 with ellipsis.
+    expect(formatHighlightNotePreview("One\nTwo\nThree\nFour\nFive\nSix")).toBe(
+      "One\nTwo\nThree\nFour…",
+    );
+
+    // Exceeding char budget trims cleanly at a word boundary and appends ellipsis.
+    const longNote =
+      "Key convergence assumption holds whenever step size stays strictly below inverse smoothness constant across every iteration";
+    const preview = formatHighlightNotePreview(longNote, 48, 4);
+    expect(preview).toBe("Key convergence assumption holds whenever step…");
+  });
+
+  it("enforces minimum note popover dimensions and clamps resized bounds inside container", () => {
+    // Shrinking past default minimum clamps strictly at 272x165 and keeps origin pinned.
+    const atMin = computeResizedPopoverBounds({
+      edge: "corner",
+      startLeft: 120,
+      startTop: 100,
+      startWidth: POPOVER_NOTE_MIN_WIDTH_PX,
+      startHeight: POPOVER_NOTE_MIN_HEIGHT_PX,
+      deltaX: -80,
+      deltaY: -60,
+      containerWidth: 800,
+      containerHeight: 600,
+    });
+    expect(atMin).toEqual({
+      left: 120,
+      top: 100,
+      width: POPOVER_NOTE_MIN_WIDTH_PX,
+      height: POPOVER_NOTE_MIN_HEIGHT_PX,
+    });
+
+    // Edge-specific drags only alter their respective axis.
+    const rightOnly = computeResizedPopoverBounds({
+      edge: "right",
+      startLeft: 120,
+      startTop: 100,
+      startWidth: 272,
+      startHeight: 165,
+      deltaX: 90,
+      deltaY: 120,
+      containerWidth: 800,
+      containerHeight: 600,
+    });
+    expect(rightOnly).toEqual({
+      left: 120,
+      top: 100,
+      width: 362,
+      height: 165,
+    });
+
+    const bottomOnly = computeResizedPopoverBounds({
+      edge: "bottom",
+      startLeft: 120,
+      startTop: 100,
+      startWidth: 272,
+      startHeight: 165,
+      deltaX: 90,
+      deltaY: 120,
+      containerWidth: 800,
+      containerHeight: 600,
+    });
+    expect(bottomOnly).toEqual({
+      left: 120,
+      top: 100,
+      width: 272,
+      height: 285,
+    });
+
+    // Expanding near the right/bottom margins shifts origin inward cleanly without clipping.
+    const edgeShifted = computeResizedPopoverBounds({
+      edge: "corner",
+      startLeft: 520,
+      startTop: 420,
+      startWidth: 272,
+      startHeight: 165,
+      deltaX: 140,
+      deltaY: 100,
+      containerWidth: 800,
+      containerHeight: 600,
+    });
+    expect(edgeShifted).toEqual({
+      left: 380,
+      top: 327,
+      width: 412,
+      height: 265,
+    });
+
+    // Narrow container caps remembered custom size within container bounds minus margins.
+    expect(
+      clampPopoverNoteSize({
+        width: 500,
+        height: 400,
+        containerWidth: 300,
+        containerHeight: 200,
+      }),
+    ).toEqual({ width: 284, height: 184 });
+  });
+
+  it("clamps dragged popover coordinates within container margins", () => {
+    expect(
+      computeDraggedPopoverPosition({
+        startLeft: 200,
+        startTop: 150,
+        deltaX: 45,
+        deltaY: -30,
+        popoverWidth: 272,
+        popoverHeight: 165,
+        containerWidth: 800,
+        containerHeight: 600,
+      }),
+    ).toEqual({ left: 245, top: 120 });
+
+    // Clamps cleanly at top-left and bottom-right viewport margins.
+    expect(
+      computeDraggedPopoverPosition({
+        startLeft: 50,
+        startTop: 40,
+        deltaX: -200,
+        deltaY: -200,
+        popoverWidth: 272,
+        popoverHeight: 165,
+        containerWidth: 800,
+        containerHeight: 600,
+      }),
+    ).toEqual({ left: 8, top: 8 });
+
+    expect(
+      computeDraggedPopoverPosition({
+        startLeft: 400,
+        startTop: 350,
+        deltaX: 500,
+        deltaY: 400,
+        popoverWidth: 272,
+        popoverHeight: 165,
+        containerWidth: 800,
+        containerHeight: 600,
+      }),
+    ).toEqual({ left: 520, top: 427 });
   });
 });

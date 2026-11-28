@@ -83,7 +83,7 @@ export function formatLinkError(err: unknown): string {
 }
 
 export type HighlightErrorAction =
-  "load" | "create" | "recolor" | "delete" | "copy";
+  "load" | "create" | "recolor" | "note" | "delete" | "copy";
 
 /**
  * Formats a highlight persistence or clipboard error into plain sentence-case copy.
@@ -100,7 +100,7 @@ export function formatHighlightError(
     isRecord(err) && typeof err.code === "string" ? err.code : "internal";
 
   if (code === "invalid_highlight") {
-    if (action === "recolor" || action === "delete") {
+    if (action === "recolor" || action === "note" || action === "delete") {
       return "Highlight could not be updated because its data is no longer valid.";
     }
     return "Could not save highlight — the selected text geometry is invalid.";
@@ -119,6 +119,8 @@ export function formatHighlightError(
       return "Could not save highlight.";
     case "recolor":
       return "Could not change highlight color.";
+    case "note":
+      return "Could not save highlight note.";
     case "delete":
       return "Could not delete highlight.";
   }

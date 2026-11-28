@@ -1,6 +1,7 @@
 //! Document content fingerprinting (pure-Rust FIPS 180-4 `SHA-256`) and atomic
 //! per-document JSON persistence for on-page text highlights.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
@@ -27,6 +28,9 @@ pub const MAX_RECTS_PER_SEGMENT: usize = 512;
 
 /// Maximum UTF-8 byte length stored for a highlight's quote text.
 pub const MAX_QUOTE_BYTES: usize = 32_768;
+
+/// Maximum UTF-8 byte length stored for a highlight's optional note text.
+pub const MAX_NOTE_BYTES: usize = 32_768;
 
 /// Maximum ASCII byte length permitted for a highlight identifier.
 pub const MAX_HIGHLIGHT_ID_BYTES: usize = 128;
@@ -68,6 +72,9 @@ pub struct HighlightRecord {
     pub segments: Vec<HighlightSegment>,
     /// Pre-formatted passage text captured at creation time.
     pub quote: String,
+    /// Optional user-authored plain-text note attached to this highlight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// Creation timestamp in Unix seconds.
     pub created_at_unix: u64,
     /// Last modification timestamp in Unix seconds.
@@ -247,6 +254,7 @@ impl HighlightStore {
             color: input.color,
             segments,
             quote,
+            note: None,
             created_at_unix: now,
             updated_at_unix: now,
         };
@@ -287,6 +295,49 @@ impl HighlightStore {
         };
 
         existing.color = color;
+        existing.updated_at_unix = now_unix_secs();
+        let updated = existing.clone();
+
+        let target_path = self.highlight_file_path(fingerprint);
+        save_file_atomic(&target_path, &file)?;
+
+        Ok(updated)
+    }
+
+    /// Updates or clears the plain-text note attached to an existing highlight identified by `id`.
+    ///
+    /// Line endings are normalized to `\n`, whitespace-only notes are cleared to `None`, and
+    /// oversized notes are truncated cleanly on a UTF-8 char boundary at [`MAX_NOTE_BYTES`].
+    ///
+    /// # Errors
+    /// - Returns [`ReaderError::InvalidHighlight`] if `fingerprint` or `id` is invalid, or if no
+    ///   matching highlight exists for `fingerprint`.
+    /// - Returns [`ReaderError::Io`] or [`ReaderError::Internal`] if persistence fails.
+    pub fn update_note(
+        &self,
+        fingerprint: &str,
+        id: &str,
+        note: Option<&str>,
+    ) -> Result<HighlightRecord, ReaderError> {
+        validate_fingerprint(fingerprint)?;
+        validate_highlight_id(id)?;
+
+        let sanitized = sanitize_note(note);
+
+        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut file = self.load_file_or_empty(fingerprint)?;
+
+        let Some(existing) = file.highlights.iter_mut().find(|item| item.id == id) else {
+            return Err(ReaderError::InvalidHighlight(format!(
+                "highlight '{id}' not found"
+            )));
+        };
+
+        if existing.note == sanitized {
+            return Ok(existing.clone());
+        }
+
+        existing.note = sanitized;
         existing.updated_at_unix = now_unix_secs();
         let updated = existing.clone();
 
@@ -550,14 +601,50 @@ fn sanitize_loaded_record(record: HighlightRecord) -> Option<HighlightRecord> {
     }
     let segments = sanitize_segments(record.segments).ok()?;
     let quote = truncate_utf8_bytes(&record.quote, MAX_QUOTE_BYTES);
+    let note = sanitize_note(record.note.as_deref());
     Some(HighlightRecord {
         id: record.id,
         color: record.color,
         segments,
         quote,
+        note,
         created_at_unix: record.created_at_unix,
         updated_at_unix: record.updated_at_unix,
     })
+}
+
+fn sanitize_note(note: Option<&str>) -> Option<String> {
+    let raw = note?;
+    let normalized = normalize_line_endings(raw);
+    let bounded = if normalized.len() <= MAX_NOTE_BYTES {
+        normalized.into_owned()
+    } else {
+        truncate_utf8_bytes(&normalized, MAX_NOTE_BYTES)
+    };
+    if bounded.trim().is_empty() {
+        return None;
+    }
+    Some(bounded)
+}
+
+fn normalize_line_endings(text: &str) -> Cow<'_, str> {
+    if !text.contains('\r') {
+        return Cow::Borrowed(text);
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push('\n');
+        } else {
+            out.push(ch);
+        }
+    }
+    Cow::Owned(out)
 }
 
 fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
@@ -1223,6 +1310,7 @@ mod tests {
                     rects: vec![sample_rect()],
                 }],
                 quote: String::new(),
+                note: None,
                 created_at_unix: 1,
                 updated_at_unix: 1,
             });
@@ -1364,6 +1452,7 @@ mod tests {
                         rects: vec![sample_rect()],
                     }],
                     quote: "bad".to_owned(),
+                    note: None,
                     created_at_unix: 10,
                     updated_at_unix: 10,
                 },
@@ -1375,6 +1464,7 @@ mod tests {
                         rects: vec![sample_rect()],
                     }],
                     quote: "good".to_owned(),
+                    note: Some("Kept note".to_owned()),
                     created_at_unix: 20,
                     updated_at_unix: 20,
                 },
@@ -1386,6 +1476,129 @@ mod tests {
         let loaded = store.get(&fp).expect("load filtered records");
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].id, "good-id");
+        assert_eq!(loaded[0].note.as_deref(), Some("Kept note"));
+    }
+
+    #[test]
+    fn store_update_note_round_trip_normalizes_clears_and_is_idempotent() {
+        let dir = TempDirGuard::new("note-crud");
+        let highlights_dir = dir.path.join("highlights");
+        let store = HighlightStore::new(highlights_dir.clone());
+        let fp = sample_fingerprint();
+        let json_path = highlights_dir.join(format!("{fp}.json"));
+        let tmp_path = temp_highlight_path(&json_path);
+
+        let created = store
+            .create(sample_input("hl-note", HighlightColor::Yellow))
+            .expect("create highlight");
+        assert_eq!(created.note, None);
+
+        // Highlights without notes omit `"note"` from persisted JSON.
+        let initial_json = fs::read_to_string(&json_path).expect("read initial highlights json");
+        assert!(!initial_json.contains("\"note\""));
+
+        // Line endings normalize to `\n` while preserving trailing space during editing.
+        let updated = store
+            .update_note(&fp, "hl-note", Some("Line 1\r\nLine 2\rLine 3 "))
+            .expect("update note");
+        assert_eq!(updated.note.as_deref(), Some("Line 1\nLine 2\nLine 3 "));
+        assert!(updated.updated_at_unix >= created.created_at_unix);
+        assert!(!tmp_path.exists());
+
+        // Idempotent update returns existing record without error.
+        let idempotent = store
+            .update_note(&fp, "hl-note", Some("Line 1\nLine 2\nLine 3 "))
+            .expect("idempotent note update");
+        assert_eq!(idempotent, updated);
+
+        // Recoloring preserves the existing note intact.
+        let recolored = store
+            .update_color(&fp, "hl-note", HighlightColor::Green)
+            .expect("recolor highlight with note");
+        assert_eq!(recolored.color, HighlightColor::Green);
+        assert_eq!(recolored.note.as_deref(), Some("Line 1\nLine 2\nLine 3 "));
+
+        // Whitespace-only note clears to `None` and omits `"note"` on disk.
+        let cleared_ws = store
+            .update_note(&fp, "hl-note", Some("   \r\n\t  "))
+            .expect("clear note via whitespace");
+        assert_eq!(cleared_ws.note, None);
+        let cleared_json = fs::read_to_string(&json_path).expect("read cleared highlights json");
+        assert!(!cleared_json.contains("\"note\""));
+
+        // Explicit `None` clears a populated note.
+        store
+            .update_note(&fp, "hl-note", Some("Temporary note"))
+            .expect("set temporary note");
+        let cleared_none = store
+            .update_note(&fp, "hl-note", None)
+            .expect("clear note via None");
+        assert_eq!(cleared_none.note, None);
+
+        // Missing highlight ID and malformed fingerprint fail with InvalidHighlight.
+        assert!(matches!(
+            store.update_note(&fp, "missing-id", Some("text")),
+            Err(ReaderError::InvalidHighlight(_))
+        ));
+        assert!(matches!(
+            store.update_note("../bad", "hl-note", Some("text")),
+            Err(ReaderError::InvalidHighlight(_))
+        ));
+    }
+
+    #[test]
+    fn store_update_note_truncates_oversized_utf8_and_deserializes_legacy_records() {
+        let dir = TempDirGuard::new("note-utf8-legacy");
+        let highlights_dir = dir.path.join("highlights");
+        fs::create_dir_all(&highlights_dir).expect("create highlights dir");
+        let store = HighlightStore::new(highlights_dir.clone());
+        let fp = sample_fingerprint();
+        let json_path = highlights_dir.join(format!("{fp}.json"));
+
+        // Legacy CR-010 JSON record without `"note"` field loads cleanly with `note: None`.
+        let legacy_json = format!(
+            r#"{{
+  "version": 1,
+  "fingerprint": "{fp}",
+  "last_known_path": "/docs/legacy.pdf",
+  "highlights": [
+    {{
+      "id": "legacy-hl",
+      "color": "pink",
+      "segments": [{{ "page_index": 0, "rects": [{{ "x": 0.1, "y": 0.2, "width": 0.3, "height": 0.02 }}] }}],
+      "quote": "Legacy passage",
+      "created_at_unix": 100,
+      "updated_at_unix": 100
+    }}
+  ]
+}}"#
+        );
+        fs::write(&json_path, legacy_json).expect("write legacy highlights json");
+
+        let loaded = store.get(&fp).expect("load legacy highlights");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "legacy-hl");
+        assert_eq!(loaded[0].note, None);
+
+        // Oversized multi-byte UTF-8 note truncates cleanly on a char boundary.
+        let mut big_note = String::from("a");
+        while big_note.len() <= MAX_NOTE_BYTES + 16 {
+            big_note.push('📝');
+        }
+        let updated = store
+            .update_note(&fp, "legacy-hl", Some(&big_note))
+            .expect("update oversized UTF-8 note");
+        let saved_note = updated.note.as_deref().expect("truncated note present");
+        assert!(saved_note.len() <= MAX_NOTE_BYTES);
+        assert!(saved_note.ends_with('📝'));
+
+        // Spaces past MAX_NOTE_BYTES followed by text collapse to None cleanly.
+        let mut padded = " ".repeat(MAX_NOTE_BYTES + 10);
+        padded.push_str("tail");
+        let collapsed = store
+            .update_note(&fp, "legacy-hl", Some(&padded))
+            .expect("collapse whitespace-prefix oversized note");
+        assert_eq!(collapsed.note, None);
     }
 
     #[test]

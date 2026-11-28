@@ -15,6 +15,12 @@ export interface HighlightAnchorRect {
   readonly height: number;
 }
 
+export interface HoveredHighlightTarget {
+  readonly documentId: number;
+  readonly highlightId: string;
+  readonly anchorRect: HighlightAnchorRect;
+}
+
 export interface HighlightLayerSyncParams {
   readonly documentId: number;
   readonly renderMin: number;
@@ -44,6 +50,9 @@ export interface HighlightLayerEngineOptions {
     documentId: number,
     highlightId: string,
     anchorRect: HighlightAnchorRect,
+  ) => void;
+  readonly onHoverHighlightChange?: (
+    hover: HoveredHighlightTarget | null,
   ) => void;
   readonly onDismissPopover: () => void;
 }
@@ -90,6 +99,7 @@ export function createHighlightLayerEngine({
   clearActiveSelection,
   onCreateFromSelection,
   onSelectHighlight,
+  onHoverHighlightChange,
   onDismissPopover,
 }: HighlightLayerEngineOptions): HighlightLayerEngine {
   let currentDocId: number | null = null;
@@ -98,6 +108,7 @@ export function createHighlightLayerEngine({
   const mountedLayers = new Map<number, HTMLElement>();
   const groupsByPage = new Map<number, Map<string, MountedGroupEntry>>();
   let hoveredHighlightId: string | null = null;
+  let hoverPreviewEmitted = false;
   let selectedHighlightId: string | null = null;
   let pointerDown: PointerDownState | null = null;
   let pointerUpHandled = false;
@@ -155,6 +166,14 @@ export function createHighlightLayerEngine({
     }
   }
 
+  function clearHoverPreview(): void {
+    if (!hoverPreviewEmitted) {
+      return;
+    }
+    hoverPreviewEmitted = false;
+    onHoverHighlightChange?.(null);
+  }
+
   function clearHover(): void {
     if (hoveredHighlightId) {
       toggleGroupClassAcrossPages(
@@ -165,10 +184,15 @@ export function createHighlightLayerEngine({
       hoveredHighlightId = null;
     }
     viewportEl.classList?.remove("viewport--highlight-hover");
+    clearHoverPreview();
   }
 
-  function applyHover(highlightId: string): void {
-    if (hoveredHighlightId === highlightId) {
+  function applyHover(hit: HoveredHighlightTarget): void {
+    const selectionActive = hasActiveViewportSelection();
+    if (hoveredHighlightId === hit.highlightId) {
+      if (selectionActive) {
+        clearHoverPreview();
+      }
       return;
     }
     if (hoveredHighlightId) {
@@ -178,13 +202,19 @@ export function createHighlightLayerEngine({
         false,
       );
     }
-    hoveredHighlightId = highlightId;
+    hoveredHighlightId = hit.highlightId;
     toggleGroupClassAcrossPages(
-      highlightId,
+      hit.highlightId,
       "pdf-highlight-group--hover",
       true,
     );
     viewportEl.classList?.add("viewport--highlight-hover");
+    if (selectionActive) {
+      clearHoverPreview();
+    } else {
+      hoverPreviewEmitted = true;
+      onHoverHighlightChange?.(hit);
+    }
   }
 
   function removePageLayer(pageIndex: number): void {
@@ -513,6 +543,7 @@ export function createHighlightLayerEngine({
     if (destroyed || event.button !== 0) {
       return;
     }
+    clearHoverPreview();
     pointerUpHandled = false;
     suppressNextClick = false;
     pointerDown = {
@@ -548,7 +579,7 @@ export function createHighlightLayerEngine({
 
     const hit = resolveHighlightHitAtClientPoint(event.clientX, event.clientY);
     if (hit) {
-      applyHover(hit.highlightId);
+      applyHover(hit);
     } else {
       clearHover();
     }

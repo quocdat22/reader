@@ -80,6 +80,9 @@
           anchorRect,
         });
       },
+      onHoverHighlightChange: (hover) => {
+        actions.setHoveredHighlight(hover);
+      },
       onDismissPopover: () => {
         actions.closeHighlightPopover();
       },
@@ -95,6 +98,7 @@
         actions.applyViewportSnapshot(snapshot.documentId, snapshot, reason);
       },
       onViewportRelayout: () => {
+        actions.clearHoveredHighlight();
         actions.closeHighlightPopover();
       },
     });

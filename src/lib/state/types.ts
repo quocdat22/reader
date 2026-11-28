@@ -96,7 +96,23 @@ export interface HighlightPopoverAnchorRect {
   readonly height: number;
 }
 
+export type HighlightNoteSaveStatus = "idle" | "saving" | "saved" | "error";
+
+export interface HighlightNoteSaveState {
+  readonly highlightId: string;
+  readonly status: HighlightNoteSaveStatus;
+}
+
 export interface ActiveHighlightPopover {
+  readonly documentId: number;
+  readonly highlightId: string;
+  /** Anchor coordinates relative to `.viewport-host` client frame. */
+  readonly anchorRect: HighlightPopoverAnchorRect;
+  /** Whether the inline note editor pane is expanded inside `#highlight-popover`. */
+  readonly noteOpen?: boolean;
+}
+
+export interface HoveredHighlightNote {
   readonly documentId: number;
   readonly highlightId: string;
   /** Anchor coordinates relative to `.viewport-host` client frame. */

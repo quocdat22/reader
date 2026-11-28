@@ -10,6 +10,7 @@ export interface ShortcutRouterDeps {
   readonly getViewportEl: () => HTMLElement | null;
   readonly isInsideToc: (target: EventTarget | null) => boolean;
   readonly isInsideSearch: (target: EventTarget | null) => boolean;
+  readonly isInsideHighlightPopover?: (target: EventTarget | null) => boolean;
 }
 
 function isEditableElement(target: EventTarget | null): boolean {
@@ -80,6 +81,7 @@ export function installShortcutRouter({
   getViewportEl,
   isInsideToc,
   isInsideSearch,
+  isInsideHighlightPopover,
 }: ShortcutRouterDeps): () => void {
   let wheelAccumulator = 0;
   let wheelResetTimer: ReturnType<typeof setTimeout> | null = null;
@@ -118,7 +120,11 @@ export function installShortcutRouter({
       !event.altKey &&
       !event.shiftKey
     ) {
-      if (inEditable && !isInsideSearch(target)) {
+      if (
+        inEditable &&
+        !isInsideSearch(target) &&
+        !isInsideHighlightPopover?.(target)
+      ) {
         handleEscapeFocus();
         return;
       }

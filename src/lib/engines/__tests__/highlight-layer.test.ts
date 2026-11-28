@@ -260,6 +260,7 @@ describe("createHighlightLayerEngine", () => {
 
     const slot0 = createMockNode("div");
     slot0.rect = makeRect(100, 56, 600, 800);
+    viewportNode.appendChild(slot0);
     const slot1 = createMockNode("div");
     slot1.rect = makeRect(100, 872, 600, 800);
     const slot2 = createMockNode("div");
@@ -375,6 +376,7 @@ describe("createHighlightLayerEngine", () => {
 
     const slot0 = createMockNode("div");
     slot0.rect = makeRect(100, 56, 600, 800);
+    viewportNode.appendChild(slot0);
     const pageOffsets: PageLayoutGeom[] = [
       { top: 20, width: 600, height: 800, widthPx: 600, heightPx: 800 },
     ];
@@ -705,6 +707,157 @@ describe("createHighlightLayerEngine", () => {
     engine.destroy();
     expect(windowListeners.get("pointerup")?.size ?? 0).toBe(0);
     expect(windowListeners.get("pointercancel")?.size ?? 0).toBe(0);
+  });
+
+  it("emits onHoverHighlightChange on transitions only and clears on pointerdown, selection, link, scroll, and leave", () => {
+    const hostNode = createMockNode("div");
+    hostNode.rect = makeRect(0, 36, 800, 1000);
+    const viewportNode = createMockNode("div");
+    viewportNode.rect = makeRect(0, 36, 800, 1000);
+    hostNode.appendChild(viewportNode);
+
+    const slot0 = createMockNode("div");
+    slot0.rect = makeRect(100, 56, 600, 800);
+    viewportNode.appendChild(slot0);
+    const pageOffsets: PageLayoutGeom[] = [
+      { top: 20, width: 600, height: 800, widthPx: 600, heightPx: 800 },
+    ];
+
+    let linkAtPoint = false;
+    const onHoverHighlightChange = vi.fn();
+
+    const engine = createHighlightLayerEngine({
+      viewportEl: viewportNode as unknown as HTMLElement,
+      getHighlighterMode: () => false,
+      isLinkAtPoint: () => linkAtPoint,
+      extractSelection: () => null,
+      clearActiveSelection: () => {},
+      onCreateFromSelection: () => {},
+      onSelectHighlight: () => {},
+      onHoverHighlightChange,
+      onDismissPopover: () => {},
+    });
+
+    const hlA = makeHighlight("hl-a", "yellow", [
+      { page_index: 0, rects: [{ x: 0.1, y: 0.2, width: 0.4, height: 0.03 }] },
+    ]);
+    const hlB = makeHighlight("hl-b", "green", [
+      { page_index: 0, rects: [{ x: 0.1, y: 0.35, width: 0.4, height: 0.03 }] },
+    ]);
+
+    engine.syncVisibleRange({
+      documentId: 12,
+      renderMin: 0,
+      renderMax: 0,
+      slotElements: [slot0 as unknown as HTMLDivElement],
+      pageOffsets,
+      highlightsByPage: groupHighlightsByPage([hlA, hlB]),
+    });
+
+    const aX = 100 + 0.2 * 600;
+    const aY = 56 + 0.21 * 800;
+    const bX = 100 + 0.2 * 600;
+    const bY = 56 + 0.36 * 800;
+
+    // Entering hlA emits once; moving within hlA does not re-emit.
+    viewportNode.dispatch("pointermove", {
+      clientX: aX,
+      clientY: aY,
+      buttons: 0,
+    });
+    viewportNode.dispatch("pointermove", {
+      clientX: aX + 12,
+      clientY: aY,
+      buttons: 0,
+    });
+    expect(onHoverHighlightChange).toHaveBeenCalledTimes(1);
+    expect(onHoverHighlightChange).toHaveBeenLastCalledWith({
+      documentId: 12,
+      highlightId: "hl-a",
+      anchorRect: {
+        left: 100 + 0.1 * 600,
+        top: 20 + 0.2 * 800,
+        width: 0.4 * 600,
+        height: 0.03 * 800,
+      },
+    });
+
+    // Gliding to hlB emits hlB cleanly.
+    viewportNode.dispatch("pointermove", {
+      clientX: bX,
+      clientY: bY,
+      buttons: 0,
+    });
+    expect(onHoverHighlightChange).toHaveBeenCalledTimes(2);
+    expect(onHoverHighlightChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({ documentId: 12, highlightId: "hl-b" }),
+    );
+
+    // Primary pointerdown immediately dismisses preview without waiting for click.
+    viewportNode.dispatch("pointerdown", {
+      button: 0,
+      clientX: bX,
+      clientY: bY,
+    });
+    expect(onHoverHighlightChange).toHaveBeenCalledTimes(3);
+    expect(onHoverHighlightChange).toHaveBeenLastCalledWith(null);
+
+    // Hovering hlA again, then hovering over a PDF link clears preview.
+    viewportNode.dispatch("pointermove", {
+      clientX: aX,
+      clientY: aY,
+      buttons: 0,
+    });
+    expect(onHoverHighlightChange).toHaveBeenCalledTimes(4);
+    linkAtPoint = true;
+    viewportNode.dispatch("pointermove", {
+      clientX: aX,
+      clientY: aY,
+      buttons: 0,
+    });
+    expect(onHoverHighlightChange).toHaveBeenCalledTimes(5);
+    expect(onHoverHighlightChange).toHaveBeenLastCalledWith(null);
+
+    // Active viewport text selection suppresses hover preview emission.
+    linkAtPoint = false;
+    mockSelection = {
+      isCollapsed: false,
+      rangeCount: 1,
+      toString: () => "selected",
+      getRangeAt: () => ({ commonAncestorContainer: slot0 }),
+      removeAllRanges: vi.fn(),
+    };
+    viewportNode.dispatch("pointermove", {
+      clientX: bX,
+      clientY: bY,
+      buttons: 0,
+    });
+    expect(onHoverHighlightChange).toHaveBeenCalledTimes(5);
+
+    // Clearing selection, hovering hlA, then scrolling or leaving clears preview.
+    mockSelection.isCollapsed = true;
+    mockSelection.rangeCount = 0;
+    viewportNode.dispatch("pointermove", {
+      clientX: aX,
+      clientY: aY,
+      buttons: 0,
+    });
+    expect(onHoverHighlightChange).toHaveBeenCalledTimes(6);
+    viewportNode.dispatch("scroll", {});
+    expect(onHoverHighlightChange).toHaveBeenCalledTimes(7);
+    expect(onHoverHighlightChange).toHaveBeenLastCalledWith(null);
+
+    viewportNode.dispatch("pointermove", {
+      clientX: aX,
+      clientY: aY,
+      buttons: 0,
+    });
+    expect(onHoverHighlightChange).toHaveBeenCalledTimes(8);
+    viewportNode.dispatch("pointerleave", {});
+    expect(onHoverHighlightChange).toHaveBeenCalledTimes(9);
+    expect(onHoverHighlightChange).toHaveBeenLastCalledWith(null);
+
+    engine.destroy();
   });
 });
 
