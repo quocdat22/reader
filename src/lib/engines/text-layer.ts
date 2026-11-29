@@ -1,4 +1,7 @@
-import { normalizeHighlightSegments } from "../domain/highlights";
+import {
+  MIN_HIGHLIGHT_RECT_DIMENSION,
+  normalizeHighlightSegments,
+} from "../domain/highlights";
 import type { ReaderApi } from "../ipc/client";
 import type {
   HighlightSegment,
@@ -35,6 +38,10 @@ export interface ExtractedSelection {
   readonly quote: string;
 }
 
+export interface SelectionQueryOptions {
+  readonly requireVisible?: boolean;
+}
+
 export interface TextLayerEngine {
   syncVisibleRange(params: TextLayerSyncParams): void;
   evictOutside(
@@ -47,8 +54,10 @@ export interface TextLayerEngine {
     pageOffsets: readonly PageLayoutGeom[],
     pageDimensions: readonly PageDimensions[],
   ): void;
+  hasActiveSelection(options?: SelectionQueryOptions): boolean;
   extractSelectionSegments(
     slotElements: readonly HTMLDivElement[],
+    options?: SelectionQueryOptions,
   ): ExtractedSelection | null;
   clearActiveSelection(): void;
   clearMounted(): void;
@@ -130,11 +139,49 @@ function selectionInsideViewport(
   }
   for (let i = 0; i < selection.rangeCount; i += 1) {
     const range = selection.getRangeAt(i);
-    if (viewportEl.contains(range.commonAncestorContainer)) {
+    if (
+      viewportEl.contains(range.commonAncestorContainer) ||
+      (typeof range.intersectsNode === "function" &&
+        range.intersectsNode(viewportEl))
+    ) {
       return true;
     }
   }
   return false;
+}
+
+function getActiveViewportRect(viewportEl: HTMLElement): DOMRect | null {
+  if (typeof viewportEl.getBoundingClientRect !== "function") {
+    return null;
+  }
+  const rect = viewportEl.getBoundingClientRect();
+  if (
+    !Number.isFinite(rect.width) ||
+    !Number.isFinite(rect.height) ||
+    rect.width <= 0 ||
+    rect.height <= 0
+  ) {
+    return null;
+  }
+  return rect;
+}
+
+function clientBoxIntersectsViewport(
+  left: number,
+  top: number,
+  right: number,
+  bottom: number,
+  viewportRect: Pick<DOMRect, "left" | "top" | "right" | "bottom">,
+): boolean {
+  if (right <= left || bottom <= top) {
+    return false;
+  }
+  return (
+    bottom > viewportRect.top &&
+    top < viewportRect.bottom &&
+    right > viewportRect.left &&
+    left < viewportRect.right
+  );
 }
 
 /**
@@ -477,7 +524,12 @@ export function createTextLayerEngine({
 
   function collectSelectedSpanFragments(
     selection: Selection,
-    onSpanPiece: (meta: SpanMeta, piece: string, subRange: Range) => void,
+    onSpanPiece: (
+      meta: SpanMeta,
+      piece: string,
+      subRange: Range,
+      layerEl: HTMLElement,
+    ) => boolean | void,
   ): void {
     const startToStart =
       typeof Range !== "undefined" ? Range.START_TO_START : 0;
@@ -487,10 +539,14 @@ export function createTextLayerEngine({
       (a, b) => a[0] - b[0],
     );
 
-    for (let r = 0; r < selection.rangeCount; r += 1) {
+    let stopped = false;
+    for (let r = 0; r < selection.rangeCount && !stopped; r += 1) {
       const range = selection.getRangeAt(r);
 
       for (const [, layerEl] of sortedLayers) {
+        if (stopped) {
+          break;
+        }
         if (!range.intersectsNode(layerEl)) {
           continue;
         }
@@ -517,7 +573,10 @@ export function createTextLayerEngine({
 
           const piece = subRange.toString();
           if (piece.length > 0) {
-            onSpanPiece(meta, piece, subRange);
+            if (onSpanPiece(meta, piece, subRange, layerEl) === false) {
+              stopped = true;
+              break;
+            }
           }
         }
       }
@@ -528,8 +587,125 @@ export function createTextLayerEngine({
     }
   }
 
+  function projectSpanPiece(
+    meta: SpanMeta,
+    subRange: Range,
+    slotEl: HTMLElement | null | undefined,
+  ): {
+    readonly rect: NormalizedRect;
+    readonly clientLeft: number;
+    readonly clientTop: number;
+    readonly clientRight: number;
+    readonly clientBottom: number;
+  } | null {
+    if (!slotEl || typeof slotEl.getBoundingClientRect !== "function") {
+      return null;
+    }
+    const slotRect = slotEl.getBoundingClientRect();
+    if (slotRect.width <= 0) {
+      return null;
+    }
+
+    if (typeof subRange.getBoundingClientRect !== "function") {
+      return null;
+    }
+    const rangeRect = subRange.getBoundingClientRect();
+    const rawX0 = (rangeRect.left - slotRect.left) / slotRect.width;
+    const rawX1 = (rangeRect.right - slotRect.left) / slotRect.width;
+    if (!Number.isFinite(rawX0) || !Number.isFinite(rawX1)) {
+      return null;
+    }
+
+    const minSpanX = meta.rect.x;
+    const maxSpanX = meta.rect.x + meta.rect.width;
+    const x0 = Math.max(minSpanX, Math.min(maxSpanX, rawX0));
+    const x1 = Math.max(minSpanX, Math.min(maxSpanX, rawX1));
+    const width = x1 - x0;
+    if (
+      width < MIN_HIGHLIGHT_RECT_DIMENSION ||
+      meta.rect.height < MIN_HIGHLIGHT_RECT_DIMENSION
+    ) {
+      return null;
+    }
+
+    const clientLeft = slotRect.left + x0 * slotRect.width;
+    const clientRight = slotRect.left + x1 * slotRect.width;
+    const clientTop =
+      slotRect.height > 0
+        ? slotRect.top + meta.rect.y * slotRect.height
+        : rangeRect.top;
+    const clientBottom =
+      slotRect.height > 0
+        ? clientTop + meta.rect.height * slotRect.height
+        : rangeRect.bottom;
+
+    return {
+      // Keep exact PDFium vertical span bounds so fallback UI font metrics never jitter highlight height.
+      rect: {
+        x: x0,
+        y: meta.rect.y,
+        width,
+        height: meta.rect.height,
+      },
+      clientLeft,
+      clientTop,
+      clientRight,
+      clientBottom,
+    };
+  }
+
+  function hasActiveSelection(options: SelectionQueryOptions = {}): boolean {
+    if (
+      typeof window === "undefined" ||
+      typeof window.getSelection !== "function"
+    ) {
+      return false;
+    }
+
+    const selection = window.getSelection();
+    if (!selectionInsideViewport(selection, viewportEl) || !selection) {
+      return false;
+    }
+
+    const viewportRect = options.requireVisible
+      ? getActiveViewportRect(viewportEl)
+      : null;
+
+    let found = false;
+    collectSelectedSpanFragments(
+      selection,
+      (meta, piece, subRange, layerEl) => {
+        if (piece.trim().length === 0) {
+          return;
+        }
+        const slotEl =
+          currentWindow.slotElements[meta.pageIndex] ?? layerEl.parentElement;
+        const projected = projectSpanPiece(meta, subRange, slotEl);
+        if (!projected) {
+          return;
+        }
+        if (
+          viewportRect === null ||
+          clientBoxIntersectsViewport(
+            projected.clientLeft,
+            projected.clientTop,
+            projected.clientRight,
+            projected.clientBottom,
+            viewportRect,
+          )
+        ) {
+          found = true;
+          return false;
+        }
+      },
+    );
+
+    return found;
+  }
+
   function extractSelectionSegments(
     slotElements: readonly HTMLDivElement[],
+    options: SelectionQueryOptions = {},
   ): ExtractedSelection | null {
     if (
       typeof window === "undefined" ||
@@ -546,61 +722,55 @@ export function createTextLayerEngine({
       return null;
     }
 
+    const viewportRect = options.requireVisible
+      ? getActiveViewportRect(viewportEl)
+      : null;
+    let hasVisibleRect = viewportRect === null;
+
     const copiedFragments: CopiedTextFragment[] = [];
     const rawRectsByPage = new Map<number, NormalizedRect[]>();
 
-    collectSelectedSpanFragments(selection, (meta, piece, subRange) => {
-      copiedFragments.push({
-        pageIndex: meta.pageIndex,
-        text: piece,
-        rect: meta.rect,
-      });
+    collectSelectedSpanFragments(
+      selection,
+      (meta, piece, subRange, layerEl) => {
+        copiedFragments.push({
+          pageIndex: meta.pageIndex,
+          text: piece,
+          rect: meta.rect,
+        });
 
-      if (piece.trim().length === 0) {
-        return;
-      }
+        if (piece.trim().length === 0) {
+          return;
+        }
 
-      const slotEl = slotElements[meta.pageIndex];
-      if (!slotEl || typeof slotEl.getBoundingClientRect !== "function") {
-        return;
-      }
-      const slotRect = slotEl.getBoundingClientRect();
-      if (slotRect.width <= 0) {
-        return;
-      }
+        const slotEl = slotElements[meta.pageIndex] ?? layerEl.parentElement;
+        const projected = projectSpanPiece(meta, subRange, slotEl);
+        if (!projected) {
+          return;
+        }
 
-      if (typeof subRange.getBoundingClientRect !== "function") {
-        return;
-      }
-      const rangeRect = subRange.getBoundingClientRect();
-      const rawX0 = (rangeRect.left - slotRect.left) / slotRect.width;
-      const rawX1 = (rangeRect.right - slotRect.left) / slotRect.width;
-      if (!Number.isFinite(rawX0) || !Number.isFinite(rawX1)) {
-        return;
-      }
+        if (!hasVisibleRect && viewportRect !== null) {
+          hasVisibleRect = clientBoxIntersectsViewport(
+            projected.clientLeft,
+            projected.clientTop,
+            projected.clientRight,
+            projected.clientBottom,
+            viewportRect,
+          );
+        }
 
-      const minSpanX = meta.rect.x;
-      const maxSpanX = meta.rect.x + meta.rect.width;
-      const x0 = Math.max(minSpanX, Math.min(maxSpanX, rawX0));
-      const x1 = Math.max(minSpanX, Math.min(maxSpanX, rawX1));
-      const width = x1 - x0;
-      if (width <= 0) {
-        return;
-      }
+        let rects = rawRectsByPage.get(meta.pageIndex);
+        if (!rects) {
+          rects = [];
+          rawRectsByPage.set(meta.pageIndex, rects);
+        }
+        rects.push(projected.rect);
+      },
+    );
 
-      let rects = rawRectsByPage.get(meta.pageIndex);
-      if (!rects) {
-        rects = [];
-        rawRectsByPage.set(meta.pageIndex, rects);
-      }
-      // Keep exact PDFium vertical span bounds so fallback UI font metrics never jitter highlight height.
-      rects.push({
-        x: x0,
-        y: meta.rect.y,
-        width,
-        height: meta.rect.height,
-      });
-    });
+    if (!hasVisibleRect) {
+      return null;
+    }
 
     const rawSegments: HighlightSegment[] = [];
     for (const [pageIndex, rects] of rawRectsByPage.entries()) {
@@ -671,6 +841,7 @@ export function createTextLayerEngine({
     syncVisibleRange,
     evictOutside,
     rescaleMounted,
+    hasActiveSelection,
     extractSelectionSegments,
     clearActiveSelection,
     clearMounted,

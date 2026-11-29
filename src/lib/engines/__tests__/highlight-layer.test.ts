@@ -1115,6 +1115,75 @@ describe("text-layer extractSelectionSegments", () => {
     expect(p1Rects[0]!.width).toBeCloseTo(0.09, 6);
     expect(p1Rects[0]!.height).toBeCloseTo(0.025, 6);
 
+    // Viewport visibility gating: visible cross-page selection passes `requireVisible: true`.
+    viewportNode.rect = makeRect(0, 0, 800, 1000);
+    expect(engine.hasActiveSelection({ requireVisible: true })).toBe(true);
+    expect(
+      engine.extractSelectionSegments(
+        [
+          slot0 as unknown as HTMLDivElement,
+          slot1 as unknown as HTMLDivElement,
+        ],
+        { requireVisible: true },
+      )?.segments,
+    ).toHaveLength(2);
+
+    // Partially off-screen cross-page selection (page 0 scrolled above viewport, page 1 visible)
+    // still counts as visible and extracts both pages cleanly.
+    slot0.rect = makeRect(100, -900, 600, 800);
+    slot1.rect = makeRect(100, 20, 600, 800);
+    expect(engine.hasActiveSelection({ requireVisible: true })).toBe(true);
+    expect(
+      engine.extractSelectionSegments(
+        [
+          slot0 as unknown as HTMLDivElement,
+          slot1 as unknown as HTMLDivElement,
+        ],
+        { requireVisible: true },
+      )?.segments,
+    ).toHaveLength(2);
+
+    // Completely scrolled off-screen stale selection is ignored when `requireVisible: true`,
+    // while still available when `requireVisible` is omitted.
+    slot0.rect = makeRect(100, -2000, 600, 800);
+    slot1.rect = makeRect(100, -1100, 600, 800);
+    expect(engine.hasActiveSelection({ requireVisible: true })).toBe(false);
+    expect(
+      engine.extractSelectionSegments(
+        [
+          slot0 as unknown as HTMLDivElement,
+          slot1 as unknown as HTMLDivElement,
+        ],
+        { requireVisible: true },
+      ),
+    ).toBeNull();
+    expect(engine.hasActiveSelection()).toBe(true);
+    expect(
+      engine.extractSelectionSegments([
+        slot0 as unknown as HTMLDivElement,
+        slot1 as unknown as HTMLDivElement,
+      ]),
+    ).not.toBeNull();
+
+    // Selection whose commonAncestorContainer rose above `#viewport` still resolves via `intersectsNode(viewportEl)`.
+    slot0.rect = makeRect(100, 20, 600, 800);
+    slot1.rect = makeRect(100, 840, 600, 800);
+    const outerContainer = createMockNode("div");
+    activeSelectionRange.commonAncestorContainer = outerContainer;
+    const baseIntersects = activeSelectionRange.intersectsNode;
+    activeSelectionRange.intersectsNode = (node: MockDomNode) =>
+      node === viewportNode || baseIntersects(node);
+    expect(engine.hasActiveSelection({ requireVisible: true })).toBe(true);
+    expect(
+      engine.extractSelectionSegments(
+        [
+          slot0 as unknown as HTMLDivElement,
+          slot1 as unknown as HTMLDivElement,
+        ],
+        { requireVisible: true },
+      )?.quote,
+    ).toBe("llo wor\nNext");
+
     engine.destroy();
   });
 });

@@ -149,6 +149,8 @@ export interface AppActions {
     documentId: number,
     options?: { force?: boolean },
   ): Promise<void>;
+  highlightCurrentSelection(): boolean;
+  highlightSelectionOrToggleMode(): boolean;
   toggleHighlighterMode(): void;
   setHighlighterMode(active: boolean): void;
   setActiveHighlightColor(color: HighlightColor): void;
@@ -1635,6 +1637,41 @@ export function createAppActions({
     setHighlighterMode(!store.highlighterMode);
   }
 
+  function highlightCurrentSelection(): boolean {
+    const doc = store.activeDoc;
+    if (!doc) {
+      return false;
+    }
+
+    const extracted = hooks.extractTextSelection?.() ?? null;
+    if (!extracted || extracted.segments.length === 0) {
+      return false;
+    }
+
+    const segments = normalizeHighlightSegments(extracted.segments);
+    if (segments.length === 0) {
+      return false;
+    }
+
+    clearHoveredHighlight();
+    closeHighlightPopover();
+    clearActiveTextSelection();
+    void createHighlightFromSelection(
+      doc.documentId,
+      segments,
+      extracted.quote,
+    );
+    return true;
+  }
+
+  function highlightSelectionOrToggleMode(): boolean {
+    if (highlightCurrentSelection()) {
+      return true;
+    }
+    toggleHighlighterMode();
+    return false;
+  }
+
   function setActiveHighlightColor(color: HighlightColor): void {
     store.activeHighlightColor = color;
   }
@@ -2375,6 +2412,8 @@ export function createAppActions({
     setSearchQuery,
     stepSearchMatch,
     ensureHighlightsLoaded,
+    highlightCurrentSelection,
+    highlightSelectionOrToggleMode,
     toggleHighlighterMode,
     setHighlighterMode,
     setActiveHighlightColor,

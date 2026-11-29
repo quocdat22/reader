@@ -257,7 +257,7 @@ export function installShortcutRouter({
       if (event.shiftKey && lower === "h") {
         if (store.activeDoc) {
           event.preventDefault();
-          actions.toggleHighlighterMode();
+          actions.highlightSelectionOrToggleMode();
         }
         return;
       }

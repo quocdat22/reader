@@ -32,6 +32,7 @@
   let inputFocused = $state(false);
   let inputDirty = $state(false);
   let pageDraft = $state("");
+  let selectionActionHint = $state(false);
 
   const toolbarModel = $derived(store.toolbarModel);
 
@@ -108,6 +109,16 @@
       event.preventDefault();
       cancelPageInput();
       actions.requestFocus("viewport");
+    }
+  }
+
+  function refreshSelectionActionHint(): void {
+    selectionActionHint = Boolean(hooks.hasTextSelection?.());
+  }
+
+  function handleHighlightPreserveSelection(event: MouseEvent): void {
+    if (event.button === 0 && hooks.hasTextSelection?.()) {
+      event.preventDefault();
     }
   }
 </script>
@@ -264,10 +275,24 @@
       id="highlight-mode-btn"
       class="icon-btn highlight-mode-btn"
       type="button"
-      title="Highlighter mode (Ctrl+Shift+H)"
+      title={selectionActionHint
+        ? "Highlight selection (Ctrl+Shift+H)"
+        : "Highlighter mode (Ctrl+Shift+H)"}
       aria-label="Highlighter mode"
       aria-pressed={Boolean(toolbarModel?.highlighterMode)}
-      onclick={() => actions.toggleHighlighterMode()}
+      onmouseenter={refreshSelectionActionHint}
+      onmouseleave={() => {
+        selectionActionHint = false;
+      }}
+      onfocus={refreshSelectionActionHint}
+      onblur={() => {
+        selectionActionHint = false;
+      }}
+      onmousedown={handleHighlightPreserveSelection}
+      onclick={() => {
+        actions.highlightSelectionOrToggleMode();
+        selectionActionHint = false;
+      }}
     >
       <HighlighterIcon color={toolbarModel?.activeHighlightColor ?? "yellow"} />
     </button>
@@ -288,6 +313,7 @@
             aria-checked={toolbarModel.activeHighlightColor === color}
             title={`${label} (${index + 1})`}
             aria-label={`${label} highlight`}
+            onmousedown={handleHighlightPreserveSelection}
             onclick={() => actions.setActiveHighlightColor(color)}
           >
             <span class={`swatch-dot swatch-dot--${color}`} aria-hidden="true"

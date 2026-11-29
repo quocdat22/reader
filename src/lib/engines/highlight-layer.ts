@@ -138,7 +138,11 @@ export function createHighlightLayerEngine({
     }
     for (let i = 0; i < selection.rangeCount; i += 1) {
       const range = selection.getRangeAt(i);
-      if (viewportEl.contains(range.commonAncestorContainer)) {
+      if (
+        viewportEl.contains(range.commonAncestorContainer) ||
+        (typeof range.intersectsNode === "function" &&
+          range.intersectsNode(viewportEl))
+      ) {
         return true;
       }
     }

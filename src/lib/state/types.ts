@@ -6,6 +6,7 @@ import type { PageSearchEntry } from "../domain/search";
 import type {
   HighlightColor,
   HighlightRecord,
+  HighlightSegment,
   NormalizedPoint,
   NormalizedRect,
   PageDimensions,
@@ -194,9 +195,16 @@ export interface ViewportCommandBridge {
   scrollToEnd?(): void;
 }
 
+export interface ExtractedTextSelection {
+  readonly segments: HighlightSegment[];
+  readonly quote: string;
+}
+
 export interface TransitionHooks {
   cancelPageInput?: () => void;
   clearTextSelection?: () => void;
+  hasTextSelection?: () => boolean;
+  extractTextSelection?: () => ExtractedTextSelection | null;
   captureTocScroll?: (doc: DocState) => void;
   isFocusInToc?: () => boolean;
   captureViewportSnapshot?: (doc: DocState) => ViewportSnapshot | null;

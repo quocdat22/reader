@@ -19,6 +19,7 @@
 | `CR-009` | Clickable PDF links & per-tab navigation history | Implemented | [SPEC §1 Non-Goals](SPEC.md#v1-non-goals-out-of-scope), [SPEC §3 Backend](SPEC.md#lightweight-documentbackend-trait-boundary), [SPEC §4 IPC](SPEC.md#4-ipc-contract), [SPEC §5 Chrome/Shortcuts](SPEC.md#aesthetic-direction), [PHASES Phase 1, 2, 4, 5](PHASES.md) | [009-clickable-pdf-links.md](changes/009-clickable-pdf-links.md) |
 | `CR-010` | Minimalist on-page 3-color text highlights (6-phase roadmap) | Implemented | [SPEC §1 Non-Goals](SPEC.md#v1-non-goals-out-of-scope), [SPEC §3 Backend](SPEC.md#3-rust-backend-design), [SPEC §4 IPC](SPEC.md#4-ipc-contract), [SPEC §5 Chrome/Modules/Shortcuts](SPEC.md#aesthetic-direction), [PHASES Phases 2–6](PHASES.md) | [highlights/README.md](highlights/README.md) |
 | `CR-011` | Inline plain-text highlight notes in `#highlight-popover` | Implemented | [SPEC §1 Non-Goals](SPEC.md#v1-non-goals-out-of-scope), [SPEC §4 IPC](SPEC.md#4-ipc-contract), [SPEC §5 Chrome/Modules/Shortcuts](SPEC.md#aesthetic-direction) | [011-highlight-notes.md](changes/011-highlight-notes.md) |
+| `CR-012` | One-shot highlighting of pre-selected text via toolbar & `Ctrl+Shift+H` | Implemented | [SPEC §5 Chrome/Shortcuts](SPEC.md#aesthetic-direction) | [012-highlight-preselected-text.md](changes/012-highlight-preselected-text.md) |
 
 ---
 

@@ -518,4 +518,92 @@ describe("installShortcutRouter highlighter mode shortcuts", () => {
       vi.useRealTimers();
     }
   });
+
+  it("highlights pre-selected viewport text one-shot on Ctrl+Shift+H without entering Highlighter Mode", async () => {
+    const store = createAppStore();
+    const scopes = createDocumentScopeRegistry();
+    const api = createFakeApi();
+    const persistence = createPersistenceQueue(api);
+    let clearedCount = 0;
+    let activeSelection: {
+      segments: Array<{
+        page_index: number;
+        rects: Array<{ x: number; y: number; width: number; height: number }>;
+      }>;
+      quote: string;
+    } | null = {
+      segments: [
+        {
+          page_index: 0,
+          rects: [{ x: 0.1, y: 0.25, width: 0.4, height: 0.02 }],
+        },
+      ],
+      quote: "Pre-selected via Reading Mode",
+    };
+
+    const actions = createAppActions({
+      store,
+      api,
+      scopes,
+      persistence,
+      hooks: {
+        extractTextSelection: () => activeSelection,
+        clearTextSelection: () => {
+          clearedCount += 1;
+          activeSelection = null;
+        },
+      },
+    });
+
+    const uninstall = installShortcutRouter({
+      store,
+      actions,
+      getViewportEl: () => viewportMock as unknown as HTMLElement,
+      isInsideToc: (target) => target === (tocMock as unknown as EventTarget),
+      isInsideSearch: (target) =>
+        target === (searchMock as unknown as EventTarget),
+    });
+
+    try {
+      await actions.openPath("/virtual/preselect.pdf");
+
+      // AltGr chord must not trigger pre-selection highlight.
+      const altGrChord = dispatchKeydown({
+        key: "H",
+        ctrlKey: true,
+        shiftKey: true,
+        altKey: true,
+      });
+      expect(altGrChord.preventDefault).not.toHaveBeenCalled();
+      expect(store.activeDoc?.highlights.items).toHaveLength(0);
+      expect(activeSelection).not.toBeNull();
+
+      // Ctrl+Shift+H highlights pre-selected text one-shot, clears selection, and keeps Reading Mode.
+      const highlightChord = dispatchKeydown({
+        key: "h",
+        ctrlKey: true,
+        shiftKey: true,
+      });
+      expect(highlightChord.preventDefault).toHaveBeenCalledTimes(1);
+      expect(store.highlighterMode).toBe(false);
+      expect(clearedCount).toBe(1);
+      expect(activeSelection).toBeNull();
+      expect(store.activeDoc?.highlights.items).toHaveLength(1);
+      expect(store.activeDoc?.highlights.items[0]?.quote).toBe(
+        "Pre-selected via Reading Mode",
+      );
+
+      // Next Ctrl+Shift+H with no selection toggles Highlighter Mode ON normally.
+      const toggleOnChord = dispatchKeydown({
+        key: "H",
+        ctrlKey: true,
+        shiftKey: true,
+      });
+      expect(toggleOnChord.preventDefault).toHaveBeenCalledTimes(1);
+      expect(store.highlighterMode).toBe(true);
+    } finally {
+      uninstall();
+      actions.dispose();
+    }
+  });
 });

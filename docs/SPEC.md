@@ -235,6 +235,8 @@ Apply `.agents/skills/frontend-design/SKILL.md` (two-pass design plan + self-cri
 > **Amended by [CR-010](highlights/ARCHITECTURE.md#6-visual-design-tokens-toolbar-controls-popover--keyboard-precedence)**: Adds a compact `26×26px` Highlighter Mode toggle button (expanding inline 3 color swatches when active) in `Toolbar.svelte` and the floating `#highlight-popover` (`[Yellow | Green | Pink | Copy | Delete]`) anchored inside `.viewport-host`.
 >
 > **Amended by [CR-011](changes/011-highlight-notes.md#5-popover-ui--keyboard-rules-srccomponentshighlightpopoversvelte-srclibenginesshortcutsts)**: Adds a Note button (`#highlight-note-btn`) inside `#highlight-popover` (`[Yellow | Green | Pink | Note | Copy | Delete]`) that expands an inline plain-text auto-saving note editor (and opens `#highlight-note-panel` automatically when clicking a highlight that already has a note) while keeping PDF pages free of extra note badges.
+>
+> **Amended by [CR-012](changes/012-highlight-preselected-text.md#2-interaction-contract--edge-cases)**: Clicking `#highlight-mode-btn` while a visible PDF text selection exists performs a one-shot highlight (keeping `highlighterMode` unchanged and Normal Reading Mode popover-free), toggling Highlighter Mode only when no visible selection exists.
 
 ### Core Layout Wireframe
 
@@ -329,6 +331,8 @@ src/
 > **Amended by [CR-010](highlights/ARCHITECTURE.md#64-keyboard-shortcuts-srclibenginesshortcutsts)**: Adds `Ctrl+Shift+H` to toggle Highlighter Mode, unmodified `1`/`2`/`3` to switch active color while in Highlighter Mode, unmodified `Delete`/`Backspace` to remove an inspected highlight while `#highlight-popover` is open, and `Esc` precedence (closing popover before search bar and Highlighter Mode).
 >
 > **Amended by [CR-011](changes/011-highlight-notes.md#5-popover-ui--keyboard-rules-srccomponentshighlightpopoversvelte-srclibenginesshortcutsts)**: `Esc` and `Ctrl+Enter` inside `#highlight-note-input` flush pending note auto-saves and close `#highlight-popover`, returning focus to `#viewport`, while keeping `Delete`/`Backspace`/`1`/`2`/`3`/`Enter` native inside `<textarea>`.
+>
+> **Amended by [CR-012](changes/012-highlight-preselected-text.md#2-interaction-contract--edge-cases)**: `Ctrl+Shift+H` highlights a visible pre-selected PDF passage one-shot (preserving `highlighterMode`) and falls back to toggling Highlighter Mode when no visible selection exists.
 
 ---
 

@@ -1712,4 +1712,167 @@ describe("Runes AppStore + AppActions", () => {
     await actions.deleteHighlight(docId, notedB!.id);
     expect(store.hoveredHighlightNote).toBeNull();
   });
+
+  it("highlights pre-selected text one-shot via highlightSelectionOrToggleMode without entering Highlighter Mode", async () => {
+    const sharedFingerprint = "c".repeat(64);
+    let nextDocId = 90;
+    let clearedSelections = 0;
+    const createdIds: string[] = [];
+    const recoloredCalls: string[] = [];
+    let currentSelection: {
+      segments: Array<{
+        page_index: number;
+        rects: Array<{ x: number; y: number; width: number; height: number }>;
+      }>;
+      quote: string;
+    } | null = null;
+
+    const { store, actions } = createHarness(
+      {
+        openDocument: async (path) =>
+          makeOpenResponse(++nextDocId, path, {
+            document_fingerprint: sharedFingerprint,
+          }),
+        createHighlight: async (params) => {
+          createdIds.push(params.id);
+          return {
+            id: params.id,
+            color: params.color,
+            segments: [...params.segments],
+            quote: params.quote,
+            created_at_unix: 100,
+            updated_at_unix: 100,
+          };
+        },
+        updateHighlightColor: async (_fp, id, color) => {
+          recoloredCalls.push(`${id}:${color}`);
+          return {
+            id,
+            color,
+            segments: [
+              {
+                page_index: 0,
+                rects: [{ x: 0.1, y: 0.2, width: 0.35, height: 0.02 }],
+              },
+            ],
+            quote: "Pre-selected sentence",
+            note: null,
+            created_at_unix: 100,
+            updated_at_unix: 200,
+          };
+        },
+      },
+      {
+        extractTextSelection: () => currentSelection,
+        clearTextSelection: () => {
+          clearedSelections += 1;
+          currentSelection = null;
+        },
+      },
+    );
+    cleanups.push(() => actions.dispose());
+
+    // Empty workspace returns false and keeps Highlighter Mode off.
+    expect(actions.highlightCurrentSelection()).toBe(false);
+    expect(store.highlighterMode).toBe(false);
+
+    await actions.openPath("/preselect/copy-a.pdf");
+    await actions.openPath("/preselect/copy-b.pdf");
+    await vi.waitFor(() => {
+      expect(store.docsById.get(91)?.highlights.status).toBe("loaded");
+      expect(store.docsById.get(92)?.highlights.status).toBe("loaded");
+    });
+
+    // 1. Pre-selected text in Reading Mode creates a highlight one-shot and keeps highlighterMode false.
+    currentSelection = {
+      segments: [
+        {
+          page_index: 0,
+          rects: [{ x: 0.1, y: 0.2, width: 0.35, height: 0.02 }],
+        },
+      ],
+      quote: "Pre-selected sentence",
+    };
+    const didHighlight = actions.highlightSelectionOrToggleMode();
+    expect(didHighlight).toBe(true);
+    expect(store.highlighterMode).toBe(false);
+    expect(clearedSelections).toBe(1);
+    expect(currentSelection).toBeNull();
+    await vi.waitFor(() => {
+      expect(createdIds).toHaveLength(1);
+    });
+    expect(store.docsById.get(91)?.highlights.items).toHaveLength(1);
+    expect(store.docsById.get(92)?.highlights.items).toHaveLength(1);
+    expect(store.docsById.get(92)?.highlights.items[0]?.color).toBe("yellow");
+
+    // 2. Near-duplicate pre-selected text with same color is a quiet no-op, still clearing selection and staying in Reading Mode.
+    currentSelection = {
+      segments: [
+        {
+          page_index: 0,
+          rects: [{ x: 0.101, y: 0.2, width: 0.348, height: 0.02 }],
+        },
+      ],
+      quote: "Pre-selected sentence",
+    };
+    expect(actions.highlightSelectionOrToggleMode()).toBe(true);
+    expect(store.highlighterMode).toBe(false);
+    expect(clearedSelections).toBe(2);
+    expect(createdIds).toHaveLength(1);
+    expect(recoloredCalls).toHaveLength(0);
+
+    // 3. Near-duplicate pre-selected text with different active color recolors in place and stays in Reading Mode.
+    actions.setActiveHighlightColor("pink");
+    currentSelection = {
+      segments: [
+        {
+          page_index: 0,
+          rects: [{ x: 0.1, y: 0.2, width: 0.35, height: 0.02 }],
+        },
+      ],
+      quote: "Pre-selected sentence",
+    };
+    expect(actions.highlightSelectionOrToggleMode()).toBe(true);
+    expect(store.highlighterMode).toBe(false);
+    expect(clearedSelections).toBe(3);
+    await vi.waitFor(() => {
+      expect(recoloredCalls).toEqual([`${createdIds[0]}:pink`]);
+    });
+    expect(store.docsById.get(91)?.highlights.items[0]?.color).toBe("pink");
+
+    // 4. Degenerate / empty selection falls back to toggling Highlighter Mode ON.
+    currentSelection = {
+      segments: [
+        {
+          page_index: 0,
+          rects: [{ x: 0.1, y: 0.2, width: 0.0001, height: 0.0001 }],
+        },
+      ],
+      quote: "",
+    };
+    expect(actions.highlightSelectionOrToggleMode()).toBe(false);
+    expect(store.highlighterMode).toBe(true);
+    expect(clearedSelections).toBe(4);
+
+    // 5. While Highlighter Mode is active, a keyboard pre-selection highlights and keeps Highlighter Mode active;
+    // invoking again with no selection exits Highlighter Mode.
+    currentSelection = {
+      segments: [
+        {
+          page_index: 1,
+          rects: [{ x: 0.15, y: 0.3, width: 0.25, height: 0.02 }],
+        },
+      ],
+      quote: "Keyboard selection in mode",
+    };
+    expect(actions.highlightSelectionOrToggleMode()).toBe(true);
+    expect(store.highlighterMode).toBe(true);
+    expect(clearedSelections).toBe(5);
+    await vi.waitFor(() => {
+      expect(createdIds).toHaveLength(2);
+    });
+
+    expect(actions.highlightSelectionOrToggleMode()).toBe(false);
+    expect(store.highlighterMode).toBe(false);
+  });
 });

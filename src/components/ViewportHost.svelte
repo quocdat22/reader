@@ -107,6 +107,12 @@
     viewportEngine = viewport;
     hooks.captureViewportSnapshot = () => viewport.captureSnapshot();
     hooks.clearTextSelection = () => textLayer.clearActiveSelection();
+    hooks.hasTextSelection = () =>
+      textLayer.hasActiveSelection({ requireVisible: true });
+    hooks.extractTextSelection = () =>
+      textLayer.extractSelectionSegments(viewport.getSlotElements(), {
+        requireVisible: true,
+      });
     hooks.onDocumentClosed = (documentId: number) => {
       textLayer.evictDocument(documentId);
       linkLayer.evictDocument(documentId);
@@ -128,6 +134,8 @@
       }
       delete hooks.captureViewportSnapshot;
       delete hooks.clearTextSelection;
+      delete hooks.hasTextSelection;
+      delete hooks.extractTextSelection;
       delete hooks.onDocumentClosed;
       highlightLayerEngine = null;
       viewportEngine = null;
